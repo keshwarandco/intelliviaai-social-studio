@@ -1,0 +1,23 @@
+# Dependencies & build caches
+node_modules/
+.pnpm-store/
+.turbo/
+.next/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Isolated worktrees & SDD scratch
+.worktrees/
+worktrees/
+.superpowers/
+
+# Logs & OS files
+*.log
+.DS_Store
