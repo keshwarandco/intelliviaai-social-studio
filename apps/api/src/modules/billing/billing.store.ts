@@ -12,6 +12,7 @@ import {
 import { OrganizationModel, type OrganizationStatus } from '../../models/organization.model.js';
 import { isValidObjectIdValue } from '../../plugins/tenant-plugin.js';
 import { BillingError } from './gst-invoice.js';
+import { ONE_TIME_PACK_CODES, getPlanDefinition } from './billing.providers.js';
 
 export interface BillingOrganizationRecord {
   id: string;
@@ -128,6 +129,7 @@ export class InMemoryBillingStore implements BillingStore {
         event &&
         event.organizationId === organizationId &&
         event.status === 'processed' &&
+        (!event.planCode || !getPlanDefinition(event.planCode)?.isOneTimeCreditPack) &&
         (event.subscriptionStatus !== undefined || event.planCode !== undefined)
       ) {
         return { ...event };
@@ -195,6 +197,7 @@ export class MongoBillingStore implements BillingStore {
     const doc = await BillingEventModel.findOne({
       organizationId,
       status: 'processed',
+      planCode: { $nin: ONE_TIME_PACK_CODES },
       $or: [
         { subscriptionStatus: { $exists: true, $ne: null } },
         { planCode: { $exists: true, $ne: null } },

@@ -8,7 +8,6 @@ import {
   type SupportedCurrency,
   type TargetCountry,
 } from '@intellivia/shared';
-import type { SubscriptionStatus } from '../../models/billing-event.model.js';
 import { CreditLedgerService } from './credit-ledger.service.js';
 import {
   BillingError,
@@ -37,6 +36,7 @@ import {
 import {
   parseRazorpayWebhookPayload,
   parseStripeWebhookPayload,
+  type ParsedWebhookEvent,
 } from './billing.webhooks.js';
 
 export {
@@ -47,6 +47,7 @@ export {
   MongoBillingStore,
   PLAN_CATALOG,
   buildIndiaGstInvoiceSummary,
+  createDefaultGatewayAdapters,
   verifyRazorpayWebhookSignature,
   verifyStripeWebhookSignature,
   type BillingCycle,
@@ -110,6 +111,7 @@ export class BillingRouterService {
   private readonly razorpayWebhookSecret?: string;
   private readonly indiaSupplierStateCode?: string;
   private readonly webBaseUrl: string;
+  private readonly allowedOrigin: string;
   private readonly adapters: PaymentGatewayAdapters;
   private readonly now: () => Date;
 
@@ -120,6 +122,7 @@ export class BillingRouterService {
     this.razorpayWebhookSecret = options.razorpayWebhookSecret;
     this.indiaSupplierStateCode = options.indiaSupplierStateCode;
     this.webBaseUrl = (options.webBaseUrl ?? 'https://app.intelliviaai.com').replace(/\/+$/, '');
+    this.allowedOrigin = new URL(this.webBaseUrl).origin;
     const defaults = createDefaultGatewayAdapters({
       stripeSecretKey: options.stripeSecretKey,
       razorpayKeyId: options.razorpayKeyId,
@@ -131,6 +134,26 @@ export class BillingRouterService {
       createRazorpayOrder: options.adapters?.createRazorpayOrder ?? defaults.createRazorpayOrder,
     };
     this.now = options.now ?? (() => new Date());
+  }
+
+  private resolveRedirectUrl(candidate: string | undefined, status: 'success' | 'canceled'): string {
+    if (!candidate) {
+      return `${this.webBaseUrl}/settings/billing?status=${status}`;
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(candidate);
+    } catch {
+      throw new BillingError(400, `Invalid ${status} redirect URL`, 'INVALID_REDIRECT_URL');
+    }
+    if (parsedUrl.origin !== this.allowedOrigin) {
+      throw new BillingError(
+        400,
+        `Checkout redirect URL must match application origin ${this.allowedOrigin}`,
+        'EXTERNAL_REDIRECT_URL'
+      );
+    }
+    return parsedUrl.toString();
   }
 
   async getBillingSummary(organizationId: string): Promise<BillingSummary> {
@@ -162,9 +185,18 @@ export class BillingRouterService {
     if (org.status !== 'active') {
       throw new BillingError(403, 'Organization is not active', 'ORG_INACTIVE');
     }
+    if (parsed.country !== org.billingCountry) {
+      throw new BillingError(
+        400,
+        `Checkout country ${parsed.country} does not match organization billing country ${org.billingCountry}`,
+        'BILLING_COUNTRY_MISMATCH'
+      );
+    }
 
-    const profile = getRegulationProfile(parsed.country);
-    const gateway = selectPaymentGateway(parsed.country);
+    const successUrl = this.resolveRedirectUrl(parsed.successUrl, 'success');
+    const cancelUrl = this.resolveRedirectUrl(parsed.cancelUrl, 'canceled');
+    const profile = getRegulationProfile(org.billingCountry);
+    const gateway = selectPaymentGateway(org.billingCountry);
     const { plan, baseAmountMinor, creditsGranted } = resolvePlanQuote(
       parsed.planCode,
       parsed.billingCycle,
@@ -209,8 +241,8 @@ export class BillingRouterService {
       unitAmountMinor: baseAmountMinor,
       credits: creditsGranted,
       vatNumber: parsed.vatNumber,
-      successUrl: parsed.successUrl ?? `${this.webBaseUrl}/settings/billing?status=success`,
-      cancelUrl: parsed.cancelUrl ?? `${this.webBaseUrl}/settings/billing?status=canceled`,
+      successUrl,
+      cancelUrl,
     });
     return {
       gateway: 'stripe',
@@ -226,40 +258,68 @@ export class BillingRouterService {
     };
   }
 
-  private async persistAndGrant(params: {
-    provider: PaymentGatewayType;
-    providerEventId: string;
-    eventType: string;
-    organizationId: string;
-    workspaceId?: string;
-    creditsToGrant: number;
-    planCode?: string;
-    subscriptionStatus?: SubscriptionStatus;
-    amountMinor?: number;
-    currency?: SupportedCurrency;
-    gstSummary?: IndiaGstInvoiceSummary;
-  }): Promise<WebhookProcessResult> {
-    const org = await this.billingStore.findOrganization(params.organizationId);
+  private async persistAndGrant(
+    provider: PaymentGatewayType,
+    parsed: ParsedWebhookEvent
+  ): Promise<WebhookProcessResult> {
+    if (parsed.ignored || !parsed.organizationId) {
+      return {
+        received: true,
+        duplicate: false,
+        ignored: true,
+        provider,
+        providerEventId: parsed.providerEventId,
+        creditsGranted: 0,
+      };
+    }
+
+    const org = await this.billingStore.findOrganization(parsed.organizationId);
     if (!org) {
       throw new BillingError(404, 'Organization not found for billing event', 'ORG_NOT_FOUND');
     }
 
+    if (parsed.creditsToGrant > 0) {
+      const expectedCurrency: SupportedCurrency = provider === 'razorpay' ? 'INR' : org.primaryCurrency;
+      if (parsed.currency !== expectedCurrency) {
+        throw new BillingError(
+          400,
+          `Webhook currency ${parsed.currency ?? 'missing'} does not match expected ${expectedCurrency}`,
+          'WEBHOOK_CURRENCY_MISMATCH'
+        );
+      }
+      if (parsed.purchasedPlanCode) {
+        const expectedBaseMinor = resolvePlanQuote(
+          parsed.purchasedPlanCode,
+          parsed.billingCycle,
+          expectedCurrency
+        ).baseAmountMinor;
+        if (parsed.amountMinor === undefined || parsed.amountMinor < expectedBaseMinor) {
+          throw new BillingError(
+            400,
+            `Webhook amount ${parsed.amountMinor ?? 'missing'} is below required base amount ${expectedBaseMinor}`,
+            'WEBHOOK_AMOUNT_MISMATCH'
+          );
+        }
+      }
+    }
+
     const recorded = await this.billingStore.recordEventOnce({
-      organizationId: params.organizationId,
-      workspaceId: params.workspaceId,
-      provider: params.provider,
-      providerEventId: params.providerEventId,
-      eventType: params.eventType,
+      organizationId: parsed.organizationId,
+      workspaceId: parsed.workspaceId,
+      provider,
+      providerEventId: parsed.providerEventId,
+      eventType: parsed.eventType,
       status: 'processed',
-      amountMinor: params.amountMinor,
-      currency: params.currency,
-      creditsGranted: params.creditsToGrant,
-      planCode: params.planCode,
-      subscriptionStatus: params.subscriptionStatus,
-      gstin: params.gstSummary?.gstin,
-      sacCode: params.gstSummary?.sacCode,
-      gstAmountPaise: params.gstSummary?.gstAmountPaise,
-      totalPaise: params.gstSummary?.totalPaise,
+      amountMinor: parsed.amountMinor,
+      currency: parsed.currency,
+      creditsGranted: parsed.creditsToGrant,
+      planCode: parsed.planCode,
+      subscriptionStatus: parsed.subscriptionStatus,
+      gstin: parsed.gstSummary?.gstin,
+      sacCode: parsed.gstSummary?.sacCode,
+      gstAmountPaise: parsed.gstSummary?.gstAmountPaise,
+      totalPaise: parsed.gstSummary?.totalPaise,
+      metadata: parsed.metadata,
       processedAt: this.now(),
     });
 
@@ -267,31 +327,39 @@ export class BillingRouterService {
       return {
         received: true,
         duplicate: true,
-        provider: params.provider,
-        providerEventId: params.providerEventId,
+        provider,
+        providerEventId: parsed.providerEventId,
         creditsGranted: 0,
       };
     }
 
-    if (params.creditsToGrant > 0) {
+    if (parsed.creditsToGrant > 0) {
+      const grantKey =
+        parsed.topUpIdempotencyKey ?? `billing:${provider}:${parsed.providerEventId}`;
       try {
         const grant = await this.creditLedger.grantCredits({
-          organizationId: params.organizationId,
-          workspaceId: params.workspaceId,
-          idempotencyKey: `billing:${params.provider}:${params.providerEventId}`,
-          amount: params.creditsToGrant,
-          provider: params.provider,
-          providerEventId: params.providerEventId,
+          organizationId: parsed.organizationId,
+          workspaceId: parsed.workspaceId,
+          idempotencyKey: grantKey,
+          amount: parsed.creditsToGrant,
+          provider,
+          providerEventId: parsed.providerEventId,
         });
         return {
           received: true,
           duplicate: grant.idempotentReplay,
-          provider: params.provider,
-          providerEventId: params.providerEventId,
+          provider,
+          providerEventId: parsed.providerEventId,
           creditsGranted: grant.creditsGranted,
         };
       } catch (err) {
-        await this.billingStore.deleteEventByProviderEventId(params.providerEventId);
+        const balanceUpdated =
+          typeof err === 'object' &&
+          err !== null &&
+          (err as { balanceUpdated?: unknown }).balanceUpdated === true;
+        if (!balanceUpdated) {
+          await this.billingStore.deleteEventByProviderEventId(parsed.providerEventId);
+        }
         throw err;
       }
     }
@@ -299,8 +367,8 @@ export class BillingRouterService {
     return {
       received: true,
       duplicate: false,
-      provider: params.provider,
-      providerEventId: params.providerEventId,
+      provider,
+      providerEventId: parsed.providerEventId,
       creditsGranted: 0,
     };
   }
@@ -321,31 +389,7 @@ export class BillingRouterService {
     if (!valid) {
       throw new BillingError(401, 'Invalid Stripe webhook signature', 'INVALID_SIGNATURE');
     }
-
-    const parsed = parseStripeWebhookPayload(rawBody);
-    if (parsed.ignored || !parsed.organizationId) {
-      return {
-        received: true,
-        duplicate: false,
-        ignored: true,
-        provider: 'stripe',
-        providerEventId: parsed.providerEventId,
-        creditsGranted: 0,
-      };
-    }
-
-    return this.persistAndGrant({
-      provider: 'stripe',
-      providerEventId: parsed.providerEventId,
-      eventType: parsed.eventType,
-      organizationId: parsed.organizationId,
-      workspaceId: parsed.workspaceId,
-      creditsToGrant: parsed.creditsToGrant,
-      planCode: parsed.planCode,
-      subscriptionStatus: parsed.subscriptionStatus,
-      amountMinor: parsed.amountMinor,
-      currency: parsed.currency,
-    });
+    return this.persistAndGrant('stripe', parseStripeWebhookPayload(rawBody));
   }
 
   async handleRazorpayWebhook(
@@ -364,31 +408,9 @@ export class BillingRouterService {
     if (!valid) {
       throw new BillingError(401, 'Invalid Razorpay webhook signature', 'INVALID_SIGNATURE');
     }
-
-    const parsed = parseRazorpayWebhookPayload(rawBody, eventIdHeader, this.indiaSupplierStateCode);
-    if (parsed.ignored || !parsed.organizationId) {
-      return {
-        received: true,
-        duplicate: false,
-        ignored: true,
-        provider: 'razorpay',
-        providerEventId: parsed.providerEventId,
-        creditsGranted: 0,
-      };
-    }
-
-    return this.persistAndGrant({
-      provider: 'razorpay',
-      providerEventId: parsed.providerEventId,
-      eventType: parsed.eventType,
-      organizationId: parsed.organizationId,
-      workspaceId: parsed.workspaceId,
-      creditsToGrant: parsed.creditsToGrant,
-      planCode: parsed.planCode,
-      subscriptionStatus: parsed.subscriptionStatus,
-      amountMinor: parsed.amountMinor,
-      currency: parsed.currency,
-      gstSummary: parsed.gstSummary,
-    });
+    return this.persistAndGrant(
+      'razorpay',
+      parseRazorpayWebhookPayload(rawBody, eventIdHeader, this.indiaSupplierStateCode)
+    );
   }
 }

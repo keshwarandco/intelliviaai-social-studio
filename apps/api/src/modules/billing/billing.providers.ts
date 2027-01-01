@@ -111,6 +111,10 @@ export interface PaymentGatewayAdapters {
   createRazorpayOrder(params: RazorpayOrderRequest): Promise<{ orderId: string; url?: string }>;
 }
 
+export const ONE_TIME_PACK_CODES: string[] = Object.values(PLAN_CATALOG)
+  .filter((plan) => plan.isOneTimeCreditPack)
+  .map((plan) => plan.code);
+
 /**
  * Prototype-safe lookup in PLAN_CATALOG.
  */
@@ -257,6 +261,12 @@ export function createDefaultGatewayAdapters(opts: {
           'line_items[0][price_data][recurring][interval]',
           params.billingCycle === 'annual' ? 'year' : 'month'
         );
+        body.set('subscription_data[metadata][organizationId]', params.organizationId);
+        body.set('subscription_data[metadata][planCode]', params.planCode);
+        body.set('subscription_data[metadata][billingCycle]', params.billingCycle);
+        if (params.vatNumber) {
+          body.set('subscription_data[metadata][vatNumber]', params.vatNumber);
+        }
       }
       if (params.vatNumber) {
         body.set('metadata[vatNumber]', params.vatNumber);

@@ -35,7 +35,7 @@ export interface ReservationResult {
   organizationId: string;
   workspaceId?: string;
   category: CreditCategory;
-  status: 'reserved' | 'settled' | 'refunded' | 'bypassed';
+  status: 'pending' | 'reserved' | 'settled' | 'refunded' | 'bypassed';
   reservedAmount: number;
   requestedAmount: number;
   balanceAfter: number;

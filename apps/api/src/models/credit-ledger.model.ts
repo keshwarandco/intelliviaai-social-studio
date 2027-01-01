@@ -10,6 +10,7 @@ export const CREDIT_LEDGER_ENTRY_TYPES = ['reservation', 'top_up', 'adjustment']
 export type CreditLedgerEntryType = (typeof CREDIT_LEDGER_ENTRY_TYPES)[number];
 
 export const CREDIT_LEDGER_STATUSES = [
+  'pending',
   'reserved',
   'settled',
   'refunded',

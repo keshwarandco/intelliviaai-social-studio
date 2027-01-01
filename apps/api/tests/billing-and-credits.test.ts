@@ -19,6 +19,7 @@ import {
   BillingRouterService,
   InMemoryBillingStore,
   buildIndiaGstInvoiceSummary,
+  createDefaultGatewayAdapters,
   selectPaymentGateway,
   verifyRazorpayWebhookSignature,
   verifyStripeWebhookSignature,
@@ -257,36 +258,55 @@ describe('CreditLedger & BillingEvent Mongoose schemas and Mongo atomic store', 
     expect(providerEventIdPath.options?.unique).toBe(true);
   });
 
-  it('uses conditional findOneAndUpdate({ _id, creditBalance: { $gte: amount } }) and compensates on duplicate key', async () => {
+  it('uses insert-first pending lock + conditional $inc on reserve and never reverts post-$inc failures', async () => {
     const orgId = new mongoose.Types.ObjectId().toHexString();
     const wsId = new mongoose.Types.ObjectId().toHexString();
     const store = new MongoAtomicCreditStore();
+    const callOrder: string[] = [];
 
+    const ledgerCreateSpy = vi
+      .spyOn(CreditLedgerModel, 'create')
+      .mockImplementation(async (doc: unknown) => {
+        callOrder.push('ledger.create');
+        const payload = doc as Record<string, unknown>;
+        return {
+          organizationId: new mongoose.Types.ObjectId(orgId),
+          workspaceId: new mongoose.Types.ObjectId(wsId),
+          idempotencyKey: payload.idempotencyKey,
+          entryType: payload.entryType,
+          category: payload.category,
+          amount: payload.amount,
+          requestedAmount: payload.requestedAmount,
+          byokBypass: payload.byokBypass,
+          status: payload.status,
+        } as never;
+      });
+    const ledgerUpdateSpy = vi
+      .spyOn(CreditLedgerModel, 'updateOne')
+      .mockResolvedValue({ acknowledged: true, modifiedCount: 1 } as never);
+    const ledgerDeleteSpy = vi
+      .spyOn(CreditLedgerModel, 'deleteOne')
+      .mockResolvedValue({ acknowledged: true, deletedCount: 1 } as never);
     const findOneLedgerSpy = vi
       .spyOn(CreditLedgerModel, 'findOne')
       .mockReturnValue({ lean: async () => null } as unknown as ReturnType<typeof CreditLedgerModel.findOne>);
+    const findOneAndUpdateLedgerSpy = vi.spyOn(CreditLedgerModel, 'findOneAndUpdate');
+    const orgFindByIdSpy = vi
+      .spyOn(OrganizationModel, 'findById')
+      .mockReturnValue({
+        select: () => ({ lean: async () => ({ creditBalance: 20 }) }),
+      } as unknown as ReturnType<typeof OrganizationModel.findById>);
     const orgUpdateSpy = vi
       .spyOn(OrganizationModel, 'findOneAndUpdate')
-      .mockReturnValue({
-        lean: async () => ({ _id: new mongoose.Types.ObjectId(orgId), creditBalance: 20 }),
-      } as unknown as ReturnType<typeof OrganizationModel.findOneAndUpdate>);
+      .mockImplementation(() => {
+        callOrder.push('org.findOneAndUpdate');
+        return {
+          lean: async () => ({ _id: new mongoose.Types.ObjectId(orgId), creditBalance: 20 }),
+        } as unknown as ReturnType<typeof OrganizationModel.findOneAndUpdate>;
+      });
     const orgExistsSpy = vi
       .spyOn(OrganizationModel, 'exists')
       .mockResolvedValue({ _id: new mongoose.Types.ObjectId(orgId) } as never);
-    const ledgerCreateSpy = vi
-      .spyOn(CreditLedgerModel, 'create')
-      .mockResolvedValue({
-        organizationId: new mongoose.Types.ObjectId(orgId),
-        workspaceId: new mongoose.Types.ObjectId(wsId),
-        idempotencyKey: 'mongo-job-1',
-        entryType: 'reservation',
-        category: 'ai_image',
-        amount: 80,
-        requestedAmount: 80,
-        balanceAfter: 20,
-        byokBypass: false,
-        status: 'reserved',
-      } as never);
 
     try {
       const service = new CreditLedgerService(store);
@@ -297,54 +317,74 @@ describe('CreditLedger & BillingEvent Mongoose schemas and Mongo atomic store', 
         amount: 80,
         category: 'ai_image',
       });
-      expect(res.balanceAfter).toBe(20);
+      expect(callOrder).toEqual(['ledger.create', 'org.findOneAndUpdate']);
+      expect(ledgerCreateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ idempotencyKey: 'mongo-job-1', status: 'pending' })
+      );
       expect(orgUpdateSpy).toHaveBeenCalledWith(
         { _id: orgId, creditBalance: { $gte: 80 } },
         { $inc: { creditBalance: -80 } },
         { new: true }
       );
+      expect(ledgerUpdateSpy).toHaveBeenCalledWith(
+        { idempotencyKey: 'mongo-job-1', organizationId: orgId, status: 'pending' },
+        { $set: { status: 'reserved', balanceAfter: 20 } }
+      );
+      expect(res.status).toBe('reserved');
+      expect(res.balanceAfter).toBe(20);
 
-      // Insufficient balance returns 402 when org exists
+      // Post-$inc updateOne failure on reserve MUST NOT refund or delete pending row
+      orgUpdateSpy.mockClear();
+      ledgerDeleteSpy.mockClear();
+      ledgerUpdateSpy.mockRejectedValueOnce(new Error('secondary update timeout'));
+      const finalizedDespiteErr = await service.reserveCredits({
+        organizationId: orgId,
+        workspaceId: wsId,
+        idempotencyKey: 'mongo-job-post-inc',
+        amount: 10,
+        category: 'ai_image',
+      });
+      expect(finalizedDespiteErr.status).toBe('reserved');
+      expect(orgUpdateSpy).toHaveBeenCalledTimes(1); // no compensating +10 refund
+      expect(ledgerDeleteSpy).not.toHaveBeenCalled();
+
+      // Insufficient balance deletes pending row and throws 402
       orgUpdateSpy.mockReturnValueOnce({
         lean: async () => null,
       } as unknown as ReturnType<typeof OrganizationModel.findOneAndUpdate>);
+      ledgerDeleteSpy.mockClear();
       await expect(
         service.reserveCredits({
           organizationId: orgId,
           workspaceId: wsId,
-          idempotencyKey: 'mongo-job-2',
+          idempotencyKey: 'mongo-job-insufficient',
           amount: 80,
           category: 'ai_image',
         })
       ).rejects.toBeInstanceOf(InsufficientCreditsError);
+      expect(ledgerDeleteSpy).toHaveBeenCalledWith({
+        idempotencyKey: 'mongo-job-insufficient',
+        status: 'pending',
+      });
 
-      // Duplicate key 11000 during create compensates by crediting back +amount
+      // Duplicate key 11000 on insert-first returns replay without touching org balance
       const dupErr = Object.assign(new Error('dup key'), { code: 11000 });
+      orgUpdateSpy.mockClear();
       ledgerCreateSpy.mockRejectedValueOnce(dupErr);
-      findOneLedgerSpy
-        .mockReturnValueOnce({ lean: async () => null } as unknown as ReturnType<typeof CreditLedgerModel.findOne>)
-        .mockReturnValueOnce({
-          lean: async () => ({
-            organizationId: new mongoose.Types.ObjectId(orgId),
-            workspaceId: new mongoose.Types.ObjectId(wsId),
-            idempotencyKey: 'mongo-job-race',
-            entryType: 'reservation',
-            category: 'ai_image',
-            amount: 30,
-            requestedAmount: 30,
-            balanceAfter: 70,
-            byokBypass: false,
-            status: 'reserved',
-          }),
-        } as unknown as ReturnType<typeof CreditLedgerModel.findOne>);
-      orgUpdateSpy
-        .mockReturnValueOnce({
-          lean: async () => ({ _id: new mongoose.Types.ObjectId(orgId), creditBalance: 40 }),
-        } as unknown as ReturnType<typeof OrganizationModel.findOneAndUpdate>)
-        .mockReturnValueOnce({
-          lean: async () => ({ _id: new mongoose.Types.ObjectId(orgId), creditBalance: 70 }),
-        } as unknown as ReturnType<typeof OrganizationModel.findOneAndUpdate>);
-
+      findOneLedgerSpy.mockReturnValueOnce({
+        lean: async () => ({
+          organizationId: new mongoose.Types.ObjectId(orgId),
+          workspaceId: new mongoose.Types.ObjectId(wsId),
+          idempotencyKey: 'mongo-job-race',
+          entryType: 'reservation',
+          category: 'ai_image',
+          amount: 30,
+          requestedAmount: 30,
+          balanceAfter: 70,
+          byokBypass: false,
+          status: 'reserved',
+        }),
+      } as unknown as ReturnType<typeof CreditLedgerModel.findOne>);
       const raceResult = await service.reserveCredits({
         organizationId: orgId,
         workspaceId: wsId,
@@ -353,12 +393,79 @@ describe('CreditLedger & BillingEvent Mongoose schemas and Mongo atomic store', 
         category: 'ai_image',
       });
       expect(raceResult.idempotentReplay).toBe(true);
-      expect(orgUpdateSpy).toHaveBeenLastCalledWith(
-        { _id: orgId },
-        { $inc: { creditBalance: 30 } },
-        { new: true }
+      expect(orgUpdateSpy).not.toHaveBeenCalled();
+      expect(orgFindByIdSpy).toHaveBeenCalled();
+
+      // Duplicate key 11000 while existing row is still 'pending' throws 409 without touching org balance
+      orgUpdateSpy.mockClear();
+      ledgerCreateSpy.mockRejectedValueOnce(dupErr);
+      findOneLedgerSpy.mockReturnValueOnce({
+        lean: async () => ({
+          organizationId: new mongoose.Types.ObjectId(orgId),
+          workspaceId: new mongoose.Types.ObjectId(wsId),
+          idempotencyKey: 'mongo-job-inflight',
+          entryType: 'reservation',
+          category: 'ai_image',
+          amount: 30,
+          requestedAmount: 30,
+          byokBypass: false,
+          status: 'pending',
+        }),
+      } as unknown as ReturnType<typeof CreditLedgerModel.findOne>);
+      await expect(
+        service.reserveCredits({
+          organizationId: orgId,
+          workspaceId: wsId,
+          idempotencyKey: 'mongo-job-inflight',
+          amount: 30,
+          category: 'ai_image',
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: 'RESERVATION_IN_PROGRESS' });
+      expect(orgUpdateSpy).not.toHaveBeenCalled();
+
+      // Post-$inc balanceAfter backfill throw in refund MUST NOT revert status to 'reserved'
+      findOneAndUpdateLedgerSpy.mockReturnValueOnce({
+        lean: async () => ({
+          organizationId: new mongoose.Types.ObjectId(orgId),
+          idempotencyKey: 'mongo-job-refund-ok',
+          entryType: 'reservation',
+          amount: 50,
+          status: 'refunded',
+        }),
+      } as unknown as ReturnType<typeof CreditLedgerModel.findOneAndUpdate>);
+      orgUpdateSpy.mockReturnValueOnce({
+        lean: async () => ({ _id: new mongoose.Types.ObjectId(orgId), creditBalance: 70 }),
+      } as unknown as ReturnType<typeof OrganizationModel.findOneAndUpdate>);
+      ledgerUpdateSpy.mockClear();
+      ledgerUpdateSpy.mockRejectedValueOnce(new Error('backfill failed'));
+      await expect(
+        service.refundReservation('mongo-job-refund-ok', 'quiet hours', orgId)
+      ).resolves.toBeUndefined();
+      // Only the best-effort balanceAfter update was attempted; no rollback to 'reserved'
+      expect(ledgerUpdateSpy).toHaveBeenCalledTimes(1);
+      expect(ledgerUpdateSpy).toHaveBeenCalledWith(
+        { idempotencyKey: 'mongo-job-refund-ok', organizationId: new mongoose.Types.ObjectId(orgId) },
+        { $set: { balanceAfter: 70 } }
       );
-      expect(orgExistsSpy).toHaveBeenCalledTimes(1);
+
+      // Post-$inc balanceAfter backfill throw in grant MUST NOT delete top_up row
+      ledgerDeleteSpy.mockClear();
+      ledgerUpdateSpy.mockClear();
+      orgUpdateSpy.mockReturnValueOnce({
+        lean: async () => ({ _id: new mongoose.Types.ObjectId(orgId), creditBalance: 1070 }),
+      } as unknown as ReturnType<typeof OrganizationModel.findOneAndUpdate>);
+      ledgerUpdateSpy.mockRejectedValueOnce(new Error('backfill failed'));
+      const granted = await service.grantCredits({
+        organizationId: orgId,
+        idempotencyKey: 'billing:stripe:invoice:in_backfill',
+        amount: 1000,
+        provider: 'stripe',
+        providerEventId: 'evt_backfill',
+      });
+      expect(granted.creditsGranted).toBe(1000);
+      expect(granted.balanceAfter).toBe(1070);
+      expect(ledgerDeleteSpy).not.toHaveBeenCalled();
+      expect(orgExistsSpy).toHaveBeenCalled();
     } finally {
       vi.restoreAllMocks();
     }
@@ -639,12 +746,63 @@ describe('Webhook signature verification & billing HTTP routes', () => {
       ).statusCode
     ).toBe(400);
 
-    // UK checkout -> Stripe
+    // Mismatched checkout country vs org.billingCountry rejected with 400 (prevents GST dodge)
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/billing/checkout',
+          headers: { authorization: `Bearer ${ownerInToken}`, 'x-workspace-id': wsInId },
+          payload: { organizationId: orgInId, country: 'US', planCode: 'starter' },
+        })
+      ).statusCode
+    ).toBe(400);
+
+    // External redirect URLs rejected with 400 (prevents open redirect)
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/billing/checkout',
+          headers: { authorization: `Bearer ${ownerUkToken}`, 'x-workspace-id': wsUkId },
+          payload: {
+            organizationId: orgUkId,
+            country: 'GB',
+            planCode: 'starter',
+            successUrl: 'https://evil.example/steal',
+          },
+        })
+      ).statusCode
+    ).toBe(400);
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/billing/checkout',
+          headers: { authorization: `Bearer ${ownerUkToken}`, 'x-workspace-id': wsUkId },
+          payload: {
+            organizationId: orgUkId,
+            country: 'GB',
+            planCode: 'starter',
+            cancelUrl: 'https://app.intelliviaai.com.evil.example/cancel',
+          },
+        })
+      ).statusCode
+    ).toBe(400);
+
+    // UK checkout -> Stripe with same-origin redirect URLs accepted
     const ukCheckout = await app.inject({
       method: 'POST',
       url: '/api/v1/billing/checkout',
       headers: { authorization: `Bearer ${ownerUkToken}`, 'x-workspace-id': wsUkId },
-      payload: { organizationId: orgUkId, country: 'GB', planCode: 'starter', billingCycle: 'monthly' },
+      payload: {
+        organizationId: orgUkId,
+        country: 'GB',
+        planCode: 'starter',
+        billingCycle: 'monthly',
+        successUrl: 'https://app.intelliviaai.com/settings/billing?ok=1',
+        cancelUrl: 'https://app.intelliviaai.com/settings/billing?cancel=1',
+      },
     });
     expect(ukCheckout.statusCode).toBe(201);
     expect(ukCheckout.json().gateway).toBe('stripe');
@@ -672,41 +830,195 @@ describe('Webhook signature verification & billing HTTP routes', () => {
     );
     expect(razorpayOrderSpy).toHaveBeenCalledTimes(1);
 
-    // Stripe webhook with non-canonical whitespace raw JSON must verify accurately
+    // Stripe subscription checkout.session.completed (mode: 'subscription') MUST NOT grant credits
     const nowSec = Math.floor(Date.now() / 1000);
-    const stripeRaw = `{  "id": "evt_stripe_paid_1",  "type": "checkout.session.completed", "data": { "object": { "payment_status": "paid", "currency": "gbp", "amount_total": 4900, "metadata": { "organizationId": "${orgUkId}", "planCode": "starter", "billingCycle": "monthly" } } } }`;
+    const stripeSubSessionRaw = `{  "id": "evt_stripe_sub_cs_1",  "type": "checkout.session.completed", "data": { "object": { "id": "cs_sub_1", "mode": "subscription", "payment_status": "paid", "currency": "gbp", "amount_total": 4900, "metadata": { "organizationId": "${orgUkId}", "planCode": "growth", "billingCycle": "monthly" } } } }`;
     const badStripeRes = await app.inject({
       method: 'POST',
       url: '/api/v1/webhooks/stripe',
       headers: { 'content-type': 'application/json', 'stripe-signature': `t=${nowSec},v1=${'0'.repeat(64)}` },
-      payload: stripeRaw,
+      payload: stripeSubSessionRaw,
     });
     expect(badStripeRes.statusCode).toBe(401);
 
-    const stripeSig = signStripeHeader(stripeRaw, STRIPE_WEBHOOK_SECRET, nowSec);
-    const stripeOk1 = await app.inject({
+    const subSessionRes = await app.inject({
       method: 'POST',
       url: '/api/v1/webhooks/stripe',
-      headers: { 'content-type': 'application/json', 'stripe-signature': stripeSig },
-      payload: stripeRaw,
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeHeader(stripeSubSessionRaw, STRIPE_WEBHOOK_SECRET, nowSec),
+      },
+      payload: stripeSubSessionRaw,
     });
-    expect(stripeOk1.statusCode).toBe(200);
-    expect(stripeOk1.json().duplicate).toBe(false);
-    expect(stripeOk1.json().creditsGranted).toBeGreaterThan(0);
-    const ukAfterFirst = await creditLedger.getBalance(orgUkId);
-    expect(ukAfterFirst).toBe(250 + stripeOk1.json().creditsGranted);
+    expect(subSessionRes.statusCode).toBe(200);
+    expect(subSessionRes.json().creditsGranted).toBe(0);
+    expect(await creditLedger.getBalance(orgUkId)).toBe(250);
 
-    // Duplicate Stripe webhook -> 200 duplicate: true, zero extra credits
-    const stripeOk2 = await app.inject({
+    // Matching Stripe invoice.paid with empty {} obj.metadata + populated subscription_details.metadata grants growth credits ONCE
+    const stripeInvRaw = JSON.stringify({
+      id: 'evt_stripe_inv_1',
+      type: 'invoice.paid',
+      data: {
+        object: {
+          id: 'in_growth_001',
+          currency: 'gbp',
+          amount_paid: 12900,
+          metadata: {},
+          subscription_details: {
+            metadata: { organizationId: orgUkId, planCode: 'growth', billingCycle: 'monthly' },
+          },
+        },
+      },
+    });
+    const stripeInvSig = signStripeHeader(stripeInvRaw, STRIPE_WEBHOOK_SECRET, nowSec);
+    const invOk1 = await app.inject({
       method: 'POST',
       url: '/api/v1/webhooks/stripe',
-      headers: { 'content-type': 'application/json', 'stripe-signature': stripeSig },
-      payload: stripeRaw,
+      headers: { 'content-type': 'application/json', 'stripe-signature': stripeInvSig },
+      payload: stripeInvRaw,
     });
-    expect(stripeOk2.statusCode).toBe(200);
-    expect(stripeOk2.json().duplicate).toBe(true);
-    expect(stripeOk2.json().creditsGranted).toBe(0);
-    expect(await creditLedger.getBalance(orgUkId)).toBe(ukAfterFirst);
+    expect(invOk1.statusCode).toBe(200);
+    expect(invOk1.json().duplicate).toBe(false);
+    expect(invOk1.json().creditsGranted).toBe(3500);
+    const ukAfterSub = await creditLedger.getBalance(orgUkId);
+    expect(ukAfterSub).toBe(250 + 3500);
+
+    // Duplicate Stripe invoice.paid event AND Basil parent.subscription_details.metadata event sharing invoice id -> zero extra credits
+    const invDup = await app.inject({
+      method: 'POST',
+      url: '/api/v1/webhooks/stripe',
+      headers: { 'content-type': 'application/json', 'stripe-signature': stripeInvSig },
+      payload: stripeInvRaw,
+    });
+    expect(invDup.statusCode).toBe(200);
+    expect(invDup.json().duplicate).toBe(true);
+    expect(invDup.json().creditsGranted).toBe(0);
+
+    const basilInvRaw = JSON.stringify({
+      id: 'evt_stripe_inv_1_basil_redelivery',
+      type: 'invoice.paid',
+      data: {
+        object: {
+          id: 'in_growth_001',
+          currency: 'gbp',
+          amount_paid: 12900,
+          metadata: {},
+          parent: {
+            subscription_details: {
+              metadata: { organizationId: orgUkId, planCode: 'growth', billingCycle: 'monthly' },
+            },
+          },
+        },
+      },
+    });
+    const basilRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeHeader(basilInvRaw, STRIPE_WEBHOOK_SECRET, nowSec),
+      },
+      payload: basilInvRaw,
+    });
+    expect(basilRes.statusCode).toBe(200);
+    expect(basilRes.json().duplicate).toBe(true);
+    expect(basilRes.json().creditsGranted).toBe(0);
+    expect(await creditLedger.getBalance(orgUkId)).toBe(ukAfterSub);
+
+    // One-time credit_pack_1000 checkout.session.completed (mode: 'payment') grants 1000 and preserves active 'growth' subscription
+    const packRaw = JSON.stringify({
+      id: 'evt_stripe_pack_1',
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          id: 'cs_pack_1',
+          mode: 'payment',
+          payment_status: 'paid',
+          payment_intent: 'pi_pack_1',
+          currency: 'gbp',
+          amount_total: 2500,
+          metadata: { organizationId: orgUkId, planCode: 'credit_pack_1000', billingCycle: 'monthly' },
+        },
+      },
+    });
+    const packRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': signStripeHeader(packRaw, STRIPE_WEBHOOK_SECRET, nowSec),
+      },
+      payload: packRaw,
+    });
+    expect(packRes.statusCode).toBe(200);
+    expect(packRes.json().creditsGranted).toBe(1000);
+    const ukAfterPack = await creditLedger.getBalance(orgUkId);
+    expect(ukAfterPack).toBe(ukAfterSub + 1000);
+
+    const ukSummaryAfterPack = await app.inject({
+      method: 'GET',
+      url: '/api/v1/billing/summary',
+      headers: { authorization: `Bearer ${analystUkToken}`, 'x-workspace-id': wsUkId },
+    });
+    expect(ukSummaryAfterPack.statusCode).toBe(200);
+    expect(ukSummaryAfterPack.json().planCode).toBe('growth');
+    expect(ukSummaryAfterPack.json().subscriptionStatus).toBe('active');
+
+    // Currency mismatch and underpaid webhook rejected with 400 and never persisted
+    const badCurrencyRaw = JSON.stringify({
+      id: 'evt_stripe_bad_currency',
+      type: 'invoice.paid',
+      data: {
+        object: {
+          id: 'in_bad_curr',
+          currency: 'usd',
+          amount_paid: 5900,
+          metadata: { organizationId: orgUkId, planCode: 'starter', billingCycle: 'monthly' },
+        },
+      },
+    });
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/webhooks/stripe',
+          headers: {
+            'content-type': 'application/json',
+            'stripe-signature': signStripeHeader(badCurrencyRaw, STRIPE_WEBHOOK_SECRET, nowSec),
+          },
+          payload: badCurrencyRaw,
+        })
+      ).statusCode
+    ).toBe(400);
+    expect(await billingStore.findEventByProviderEventId('evt_stripe_bad_currency')).toBeNull();
+
+    const underpaidRaw = JSON.stringify({
+      id: 'evt_stripe_underpaid',
+      type: 'invoice.paid',
+      data: {
+        object: {
+          id: 'in_underpaid',
+          currency: 'gbp',
+          amount_paid: 100,
+          metadata: { organizationId: orgUkId, planCode: 'starter', billingCycle: 'monthly' },
+        },
+      },
+    });
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/webhooks/stripe',
+          headers: {
+            'content-type': 'application/json',
+            'stripe-signature': signStripeHeader(underpaidRaw, STRIPE_WEBHOOK_SECRET, nowSec),
+          },
+          payload: underpaidRaw,
+        })
+      ).statusCode
+    ).toBe(400);
+    expect(await billingStore.findEventByProviderEventId('evt_stripe_underpaid')).toBeNull();
+    expect(await creditLedger.getBalance(orgUkId)).toBe(ukAfterPack);
 
     // Unpaid Stripe checkout.session.completed -> zero credits granted
     const unpaidRaw = JSON.stringify({
@@ -714,8 +1026,9 @@ describe('Webhook signature verification & billing HTTP routes', () => {
       type: 'checkout.session.completed',
       data: {
         object: {
+          mode: 'payment',
           payment_status: 'unpaid',
-          metadata: { organizationId: orgUkId, planCode: 'starter', billingCycle: 'monthly' },
+          metadata: { organizationId: orgUkId, planCode: 'credit_pack_1000', billingCycle: 'monthly' },
         },
       },
     });
@@ -730,10 +1043,10 @@ describe('Webhook signature verification & billing HTTP routes', () => {
     });
     expect(unpaidRes.statusCode).toBe(200);
     expect(unpaidRes.json().creditsGranted).toBe(0);
-    expect(await creditLedger.getBalance(orgUkId)).toBe(ukAfterFirst);
+    expect(await creditLedger.getBalance(orgUkId)).toBe(ukAfterPack);
 
-    // Razorpay webhook valid + duplicate + invalid signature (with tampered baseAmountPaise note)
-    const rzpRaw = `{  "event": "payment.captured", "payload": { "payment": { "entity": { "id": "pay_001", "amount": 471882, "currency": "INR", "notes": { "organizationId": "${orgInId}", "planCode": "starter", "billingCycle": "monthly", "gstin": "07ABCDE1234F1Z5", "baseAmountPaise": "1" } } } } }`;
+    // Razorpay payment.captured + order.paid sharing order_id grant credits strictly ONCE (with tampered baseAmountPaise note)
+    const rzpRaw = `{  "event": "payment.captured", "payload": { "payment": { "entity": { "id": "pay_001", "order_id": "order_rzp_001", "amount": 471882, "currency": "INR", "notes": { "organizationId": "${orgInId}", "planCode": "starter", "billingCycle": "monthly", "gstin": "07ABCDE1234F1Z5", "baseAmountPaise": "1" } } } } }`;
     expect(
       (
         await app.inject({
@@ -762,14 +1075,43 @@ describe('Webhook signature verification & billing HTTP routes', () => {
     });
     expect(rzpOk1.statusCode).toBe(200);
     expect(rzpOk1.json().duplicate).toBe(false);
-    expect(rzpOk1.json().creditsGranted).toBe(stripeOk1.json().creditsGranted);
+    expect(rzpOk1.json().creditsGranted).toBe(1000);
     const inAfterFirst = await creditLedger.getBalance(orgInId);
-    expect(inAfterFirst).toBe(100 + rzpOk1.json().creditsGranted);
+    expect(inAfterFirst).toBe(100 + 1000);
     const savedRzpEvent = await billingStore.findEventByProviderEventId('rzp_evt_1');
     expect(savedRzpEvent?.sacCode).toBe('998314');
     expect(savedRzpEvent?.gstAmountPaise).toBe(Math.round(399900 * 0.18));
     expect(savedRzpEvent?.totalPaise).toBe(471882);
     expect(savedRzpEvent?.workspaceId).toBeUndefined();
+
+    // Matching Razorpay order.paid event grants 0 extra credits
+    const rzpOrderPaidRaw = JSON.stringify({
+      event: 'order.paid',
+      payload: {
+        order: {
+          entity: {
+            id: 'order_rzp_001',
+            amount: 471882,
+            currency: 'INR',
+            notes: { organizationId: orgInId, planCode: 'starter', billingCycle: 'monthly' },
+          },
+        },
+        payment: { entity: { id: 'pay_001', order_id: 'order_rzp_001', amount: 471882, currency: 'INR', notes: {} } },
+      },
+    });
+    const rzpOrderPaidRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/webhooks/razorpay',
+      headers: {
+        'content-type': 'application/json',
+        'x-razorpay-signature': signRazorpayHeader(rzpOrderPaidRaw, RAZORPAY_WEBHOOK_SECRET),
+        'x-razorpay-event-id': 'rzp_evt_order_paid_1',
+      },
+      payload: rzpOrderPaidRaw,
+    });
+    expect(rzpOrderPaidRes.statusCode).toBe(200);
+    expect(rzpOrderPaidRes.json().creditsGranted).toBe(0);
+    expect(await creditLedger.getBalance(orgInId)).toBe(inAfterFirst);
 
     // Duplicate Razorpay webhook -> zero extra credits
     const rzpOk2 = await app.inject({
@@ -785,6 +1127,35 @@ describe('Webhook signature verification & billing HTTP routes', () => {
     expect(rzpOk2.statusCode).toBe(200);
     expect(rzpOk2.json().duplicate).toBe(true);
     expect(await creditLedger.getBalance(orgInId)).toBe(inAfterFirst);
+
+    // Razorpay currency mismatch rejected with 400
+    const rzpBadCurrRaw = JSON.stringify({
+      event: 'payment.captured',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_bad_curr',
+            amount: 471882,
+            currency: 'USD',
+            notes: { organizationId: orgInId, planCode: 'starter', billingCycle: 'monthly' },
+          },
+        },
+      },
+    });
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/webhooks/razorpay',
+          headers: {
+            'content-type': 'application/json',
+            'x-razorpay-signature': signRazorpayHeader(rzpBadCurrRaw, RAZORPAY_WEBHOOK_SECRET),
+            'x-razorpay-event-id': 'rzp_evt_bad_curr',
+          },
+          payload: rzpBadCurrRaw,
+        })
+      ).statusCode
+    ).toBe(400);
 
     // Failed payment updates subscriptionStatus to past_due and grants 0 credits
     const failedRaw = JSON.stringify({
@@ -812,15 +1183,45 @@ describe('Webhook signature verification & billing HTTP routes', () => {
     expect(failedRes.json().creditsGranted).toBe(0);
     expect(await creditLedger.getBalance(orgInId)).toBe(inAfterFirst);
 
+    // Buying a one-time credit pack on India org MUST NOT revive 'past_due' back to 'active'
+    const rzpPackRaw = JSON.stringify({
+      event: 'payment.captured',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_pack_in_1',
+            order_id: 'order_pack_in_1',
+            amount: 235882,
+            currency: 'INR',
+            notes: { organizationId: orgInId, planCode: 'credit_pack_1000', billingCycle: 'monthly' },
+          },
+        },
+      },
+    });
+    const rzpPackRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/webhooks/razorpay',
+      headers: {
+        'content-type': 'application/json',
+        'x-razorpay-signature': signRazorpayHeader(rzpPackRaw, RAZORPAY_WEBHOOK_SECRET),
+        'x-razorpay-event-id': 'rzp_evt_pack_in_1',
+      },
+      payload: rzpPackRaw,
+    });
+    expect(rzpPackRes.statusCode).toBe(200);
+    expect(rzpPackRes.json().creditsGranted).toBe(1000);
+
     const updatedInSummary = await app.inject({
       method: 'GET',
       url: '/api/v1/billing/summary',
       headers: { authorization: `Bearer ${ownerInToken}`, 'x-workspace-id': wsInId },
     });
     expect(updatedInSummary.statusCode).toBe(200);
+    expect(updatedInSummary.json().planCode).toBe('starter');
     expect(updatedInSummary.json().subscriptionStatus).toBe('past_due');
+    expect(updatedInSummary.json().creditBalance).toBe(inAfterFirst + 1000);
 
-    // Rollback on transient grantCredits failure allows retry to succeed
+    // Rollback on pre-mutation grantCredits failure allows retry to succeed
     const origGrant = creditLedger.grantCredits.bind(creditLedger);
     const grantSpy = vi.spyOn(creditLedger, 'grantCredits').mockRejectedValueOnce(new Error('DB transient'));
     const retryRaw = JSON.stringify({
@@ -828,6 +1229,7 @@ describe('Webhook signature verification & billing HTTP routes', () => {
       type: 'invoice.paid',
       data: {
         object: {
+          id: 'in_retry_1',
           currency: 'gbp',
           amount_paid: 4900,
           metadata: { organizationId: orgUkId, planCode: 'starter', billingCycle: 'monthly' },
@@ -853,7 +1255,88 @@ describe('Webhook signature verification & billing HTTP routes', () => {
     });
     expect(recovered.statusCode).toBe(200);
     expect(recovered.json().duplicate).toBe(false);
-    expect(recovered.json().creditsGranted).toBeGreaterThan(0);
-    expect(await creditLedger.getBalance(orgUkId)).toBe(ukAfterFirst + recovered.json().creditsGranted);
+    expect(recovered.json().creditsGranted).toBe(1000);
+    expect(await creditLedger.getBalance(orgUkId)).toBe(ukAfterPack + 1000);
+  });
+
+  it('sends subscription_data[metadata] on Stripe subscriptions and returns 503 when webhook secrets are unset', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: 'cs_live_1', url: 'https://checkout.stripe.com/c/pay/cs_live_1' }),
+    } as Response);
+
+    try {
+      const adapters = createDefaultGatewayAdapters({ stripeSecretKey: 'sk_test_123' });
+      await adapters.createStripeCheckoutSession({
+        organizationId: 'org-sub-1',
+        planCode: 'growth',
+        planName: 'Growth Studio',
+        billingCycle: 'monthly',
+        isOneTime: false,
+        currency: 'GBP',
+        unitAmountMinor: 12900,
+        credits: 3500,
+        vatNumber: 'GB123456789',
+        successUrl: 'https://app.intelliviaai.com/settings/billing?status=success',
+        cancelUrl: 'https://app.intelliviaai.com/settings/billing?status=canceled',
+      });
+      const subBody = new URLSearchParams(String(fetchSpy.mock.calls[0][1]?.body));
+      expect(subBody.get('mode')).toBe('subscription');
+      expect(subBody.get('subscription_data[metadata][organizationId]')).toBe('org-sub-1');
+      expect(subBody.get('subscription_data[metadata][planCode]')).toBe('growth');
+      expect(subBody.get('subscription_data[metadata][billingCycle]')).toBe('monthly');
+      expect(subBody.get('subscription_data[metadata][vatNumber]')).toBe('GB123456789');
+
+      await adapters.createStripeCheckoutSession({
+        organizationId: 'org-sub-1',
+        planCode: 'credit_pack_1000',
+        planName: '1,000 Credit Top-Up Pack',
+        billingCycle: 'monthly',
+        isOneTime: true,
+        currency: 'GBP',
+        unitAmountMinor: 2500,
+        credits: 1000,
+        successUrl: 'https://app.intelliviaai.com/settings/billing?status=success',
+        cancelUrl: 'https://app.intelliviaai.com/settings/billing?status=canceled',
+      });
+      const packBody = new URLSearchParams(String(fetchSpy.mock.calls[1][1]?.body));
+      expect(packBody.get('mode')).toBe('payment');
+      expect(packBody.get('subscription_data[metadata][organizationId]')).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    const unconfiguredApp = Fastify({ logger: false });
+    await unconfiguredApp.register(cookie);
+    configureAuthGuard(unconfiguredApp, { jwtSecret: TEST_JWT_SECRET });
+    registerBillingRoutes(unconfiguredApp, {
+      billingService: new BillingRouterService({
+        billingStore: new InMemoryBillingStore(),
+        creditLedger: new CreditLedgerService(new InMemoryAtomicCreditStore()),
+      }),
+    });
+    await unconfiguredApp.ready();
+    appsToClose.push(unconfiguredApp);
+
+    expect(
+      (
+        await unconfiguredApp.inject({
+          method: 'POST',
+          url: '/api/v1/webhooks/stripe',
+          headers: { 'content-type': 'application/json' },
+          payload: '{}',
+        })
+      ).statusCode
+    ).toBe(503);
+    expect(
+      (
+        await unconfiguredApp.inject({
+          method: 'POST',
+          url: '/api/v1/webhooks/razorpay',
+          headers: { 'content-type': 'application/json' },
+          payload: '{}',
+        })
+      ).statusCode
+    ).toBe(503);
   });
 });

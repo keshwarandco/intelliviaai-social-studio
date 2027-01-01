@@ -39,9 +39,10 @@ function mapMongoEntry(doc: MappableCreditLedgerDoc): CreditLedgerEntry {
 }
 
 /**
- * MongoDB atomic credit store backed by single-document conditional
- * `OrganizationModel.findOneAndUpdate({ _id, creditBalance: { $gte: amount } })`
- * and unique `CreditLedger.idempotencyKey`.
+ * MongoDB atomic credit store backed by insert-first unique `CreditLedger.idempotencyKey`
+ * locking plus conditional `OrganizationModel.findOneAndUpdate({ _id, creditBalance: { $gte: amount } })`.
+ * Once `balanceUpdated === true`, secondary ledger updates are strictly best-effort and never
+ * roll back ledger rows or creditBalance mutations.
  */
 export class MongoAtomicCreditStore implements AtomicCreditStore {
   private assertObjectId(value: string, label: string): void {
@@ -67,14 +68,6 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
     this.assertObjectId(input.organizationId, 'organizationId');
     if (input.workspaceId !== undefined) {
       this.assertObjectId(input.workspaceId, 'workspaceId');
-    }
-
-    const existing = await CreditLedgerModel.findOne({ idempotencyKey: input.idempotencyKey }).lean();
-    if (existing) {
-      const mapped = mapMongoEntry(existing);
-      assertReservationReplayMatches(mapped, input);
-      const balanceAfter = await this.readBalance(input.organizationId);
-      return { entry: mapped, balanceAfter, idempotentReplay: true };
     }
 
     if (input.byokBypass) {
@@ -106,29 +99,10 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
       }
     }
 
-    const updatedOrg = await OrganizationModel.findOneAndUpdate(
-      { _id: input.organizationId, creditBalance: { $gte: input.amount } },
-      { $inc: { creditBalance: -input.amount } },
-      { new: true }
-    ).lean();
-
-    if (!updatedOrg) {
-      const raced = await CreditLedgerModel.findOne({ idempotencyKey: input.idempotencyKey }).lean();
-      if (raced) {
-        const mapped = mapMongoEntry(raced);
-        assertReservationReplayMatches(mapped, input);
-        const balanceAfter = await this.readBalance(input.organizationId);
-        return { entry: mapped, balanceAfter, idempotentReplay: true };
-      }
-      const orgExists = await OrganizationModel.exists({ _id: input.organizationId });
-      if (!orgExists) {
-        throw new CreditLedgerError(404, 'Organization not found', 'ORG_NOT_FOUND');
-      }
-      throw new InsufficientCreditsError(input.organizationId, input.amount);
-    }
-
+    // Insert-first unique lock prevents concurrent same-idempotencyKey requests from double-debiting.
+    let pendingDoc: CreditLedgerDoc;
     try {
-      const created = await CreditLedgerModel.create({
+      pendingDoc = await CreditLedgerModel.create({
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
         idempotencyKey: input.idempotencyKey,
@@ -136,36 +110,72 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
         category: input.category,
         amount: input.amount,
         requestedAmount: input.amount,
-        balanceAfter: updatedOrg.creditBalance,
         byokBypass: false,
-        status: 'reserved',
+        status: 'pending',
       });
-      return {
-        entry: mapMongoEntry(created),
-        balanceAfter: updatedOrg.creditBalance,
-        idempotentReplay: false,
-      };
     } catch (err) {
-      const compensated = await OrganizationModel.findOneAndUpdate(
-        { _id: input.organizationId },
-        { $inc: { creditBalance: input.amount } },
-        { new: true }
-      ).lean();
-
       if (isDuplicateKeyError(err)) {
-        const raced = await CreditLedgerModel.findOne({ idempotencyKey: input.idempotencyKey }).lean();
-        if (raced) {
-          const mapped = mapMongoEntry(raced);
-          assertReservationReplayMatches(mapped, input);
-          return {
-            entry: mapped,
-            balanceAfter: compensated?.creditBalance ?? mapped.balanceAfter ?? updatedOrg.creditBalance,
-            idempotentReplay: true,
-          };
+        const existing = await CreditLedgerModel.findOne({ idempotencyKey: input.idempotencyKey }).lean();
+        if (!existing) {
+          throw new CreditLedgerError(409, 'Idempotency key conflict; retry reservation', 'IDEMPOTENCY_CONFLICT');
         }
+        const mapped = mapMongoEntry(existing);
+        assertReservationReplayMatches(mapped, input);
+        if (existing.status === 'pending') {
+          throw new CreditLedgerError(
+            409,
+            'Reservation with this idempotencyKey is currently in progress',
+            'RESERVATION_IN_PROGRESS'
+          );
+        }
+        const balanceAfter = await this.readBalance(input.organizationId);
+        return { entry: mapped, balanceAfter, idempotentReplay: true };
       }
       throw err;
     }
+
+    let balanceUpdated = false;
+    let balanceAfter = 0;
+    try {
+      const updatedOrg = await OrganizationModel.findOneAndUpdate(
+        { _id: input.organizationId, creditBalance: { $gte: input.amount } },
+        { $inc: { creditBalance: -input.amount } },
+        { new: true }
+      ).lean();
+
+      if (!updatedOrg) {
+        await CreditLedgerModel.deleteOne({ idempotencyKey: input.idempotencyKey, status: 'pending' });
+        const orgExists = await OrganizationModel.exists({ _id: input.organizationId });
+        if (!orgExists) {
+          throw new CreditLedgerError(404, 'Organization not found', 'ORG_NOT_FOUND');
+        }
+        throw new InsufficientCreditsError(input.organizationId, input.amount);
+      }
+
+      balanceUpdated = true;
+      balanceAfter = updatedOrg.creditBalance;
+    } catch (err) {
+      if (!balanceUpdated) {
+        await CreditLedgerModel.deleteOne({ idempotencyKey: input.idempotencyKey, status: 'pending' });
+        throw err;
+      }
+    }
+
+    // Finalize ledger status as reserved; never revert or delete after balanceUpdated === true.
+    try {
+      await CreditLedgerModel.updateOne(
+        { idempotencyKey: input.idempotencyKey, organizationId: input.organizationId, status: 'pending' },
+        { $set: { status: 'reserved', balanceAfter } }
+      );
+    } catch {
+      // Best-effort secondary update after committed debit; key stays locked so retries cannot double-spend.
+    }
+
+    return {
+      entry: { ...mapMongoEntry(pendingDoc), status: 'reserved', balanceAfter },
+      balanceAfter,
+      idempotentReplay: false,
+    };
   }
 
   async settle(idempotencyKey: string, now: Date, organizationId?: string): Promise<void> {
@@ -190,6 +200,9 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
       throw new CreditLedgerError(409, 'Ledger entry is not a reservation', 'INVALID_TRANSITION');
     }
     if (existing.status === 'settled' || existing.status === 'bypassed') return;
+    if (existing.status === 'pending') {
+      throw new CreditLedgerError(409, 'Cannot settle a pending credit reservation', 'INVALID_TRANSITION');
+    }
     throw new CreditLedgerError(409, 'Cannot settle a refunded credit reservation', 'INVALID_TRANSITION');
   }
 
@@ -215,27 +228,45 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
         throw new CreditLedgerError(409, 'Ledger entry is not a reservation', 'INVALID_TRANSITION');
       }
       if (existing.status === 'refunded' || existing.status === 'bypassed') return;
+      if (existing.status === 'pending') {
+        throw new CreditLedgerError(409, 'Cannot refund a pending credit reservation', 'INVALID_TRANSITION');
+      }
       throw new CreditLedgerError(409, 'Cannot refund an already settled credit reservation', 'INVALID_TRANSITION');
     }
 
+    let balanceUpdated = false;
+    let updatedBalance: number | undefined;
     try {
       const updatedOrg = await OrganizationModel.findOneAndUpdate(
         { _id: refunded.organizationId },
         { $inc: { creditBalance: refunded.amount } },
         { new: true }
       ).lean();
-      if (updatedOrg) {
+      if (!updatedOrg) {
+        throw new CreditLedgerError(404, 'Organization not found', 'ORG_NOT_FOUND');
+      }
+      balanceUpdated = true;
+      updatedBalance = updatedOrg.creditBalance;
+    } catch (err) {
+      if (!balanceUpdated) {
+        await CreditLedgerModel.updateOne(
+          { idempotencyKey, organizationId: refunded.organizationId, status: 'refunded' },
+          { $set: { status: 'reserved' }, $unset: { refundedAt: 1, refundReason: 1 } }
+        );
+        throw err;
+      }
+    }
+
+    // Best-effort balanceAfter backfill; never revert status once balanceUpdated === true.
+    if (updatedBalance !== undefined) {
+      try {
         await CreditLedgerModel.updateOne(
           { idempotencyKey, organizationId: refunded.organizationId },
-          { $set: { balanceAfter: updatedOrg.creditBalance } }
+          { $set: { balanceAfter: updatedBalance } }
         );
+      } catch {
+        // Ignored intentionally: wallet refund and ledger status transition are already committed.
       }
-    } catch (err) {
-      await CreditLedgerModel.updateOne(
-        { idempotencyKey, organizationId: refunded.organizationId, status: 'refunded' },
-        { $set: { status: 'reserved' }, $unset: { refundedAt: 1, refundReason: 1 } }
-      );
-      throw err;
     }
   }
 
@@ -278,6 +309,8 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
       throw err;
     }
 
+    let balanceUpdated = false;
+    let updatedBalance = 0;
     try {
       const updatedOrg = await OrganizationModel.findOneAndUpdate(
         { _id: input.organizationId },
@@ -287,22 +320,33 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
       if (!updatedOrg) {
         throw new CreditLedgerError(404, 'Organization not found', 'ORG_NOT_FOUND');
       }
+      balanceUpdated = true;
+      updatedBalance = updatedOrg.creditBalance;
+    } catch (err) {
+      if (!balanceUpdated) {
+        await CreditLedgerModel.deleteOne({
+          idempotencyKey: input.idempotencyKey,
+          organizationId: input.organizationId,
+          entryType: 'top_up',
+        });
+        throw err;
+      }
+    }
+
+    // Best-effort balanceAfter backfill; never delete top_up row once balanceUpdated === true.
+    try {
       await CreditLedgerModel.updateOne(
         { idempotencyKey: input.idempotencyKey, organizationId: input.organizationId },
-        { $set: { balanceAfter: updatedOrg.creditBalance } }
+        { $set: { balanceAfter: updatedBalance } }
       );
-      return {
-        entry: { ...mapMongoEntry(createdDoc), balanceAfter: updatedOrg.creditBalance },
-        balanceAfter: updatedOrg.creditBalance,
-        idempotentReplay: false,
-      };
-    } catch (err) {
-      await CreditLedgerModel.deleteOne({
-        idempotencyKey: input.idempotencyKey,
-        organizationId: input.organizationId,
-        entryType: 'top_up',
-      });
-      throw err;
+    } catch {
+      // Ignored intentionally: wallet increment and top_up ledger row are already committed.
     }
+
+    return {
+      entry: { ...mapMongoEntry(createdDoc), balanceAfter: updatedBalance },
+      balanceAfter: updatedBalance,
+      idempotentReplay: false,
+    };
   }
 }

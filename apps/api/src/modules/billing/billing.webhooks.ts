@@ -34,15 +34,20 @@ const RAZORPAY_STATUS_MAP: Record<string, SubscriptionStatus> = {
 export interface ParsedWebhookEvent {
   ignored: boolean;
   providerEventId: string;
+  topUpIdempotencyKey?: string;
   eventType: string;
   organizationId?: string;
   workspaceId?: string;
   creditsToGrant: number;
+  billingCycle: BillingCycle;
+  purchasedPlanCode?: string;
+  isOneTimePack: boolean;
   planCode?: string;
   subscriptionStatus?: SubscriptionStatus;
   amountMinor?: number;
   currency?: SupportedCurrency;
   gstSummary?: IndiaGstInvoiceSummary;
+  metadata?: Record<string, string>;
 }
 
 function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
@@ -74,13 +79,40 @@ function parseWebhookJson(rawBody: string, providerLabel: string): Record<string
   }
 }
 
+/**
+ * Selects the first Stripe metadata map containing a non-empty organizationId across
+ * session/invoice metadata, subscription_details, parent.subscription_details, and line items.
+ */
+function extractStripeTenantMetadata(obj: Record<string, unknown>): Record<string, unknown> {
+  const linesData = asPlainRecord(obj.lines)?.data;
+  const firstLine = Array.isArray(linesData) ? asPlainRecord(linesData[0]) : undefined;
+  const candidates = [
+    asPlainRecord(obj.metadata),
+    asPlainRecord(asPlainRecord(obj.subscription_details)?.metadata),
+    asPlainRecord(asPlainRecord(asPlainRecord(obj.parent)?.subscription_details)?.metadata),
+    asPlainRecord(firstLine?.metadata),
+  ];
+
+  for (const candidate of candidates) {
+    if (candidate && asString(candidate.organizationId)) {
+      return candidate;
+    }
+  }
+  for (const candidate of candidates) {
+    if (candidate && Object.keys(candidate).length > 0) {
+      return candidate;
+    }
+  }
+  return {};
+}
+
 function mapStripeSubscriptionStatus(
   eventType: string,
   obj: Record<string, unknown>
 ): SubscriptionStatus | undefined {
   switch (eventType) {
     case 'checkout.session.completed':
-      return obj.payment_status === 'paid' ? 'active' : undefined;
+      return obj.mode === 'subscription' && obj.payment_status === 'paid' ? 'active' : undefined;
     case 'invoice.paid':
       return 'active';
     case 'invoice.payment_failed':
@@ -100,7 +132,8 @@ function mapStripeSubscriptionStatus(
 
 /**
  * Parses and normalizes a signature-verified Stripe webhook payload.
- * Computes credit grants strictly from server-side PLAN_CATALOG definitions.
+ * Grants subscription credits strictly on `invoice.paid` and one-time credit packs
+ * strictly on `checkout.session.completed` (`mode === 'payment'`, `payment_status === 'paid'`).
  */
 export function parseStripeWebhookPayload(rawBody: string): ParsedWebhookEvent {
   const payload = parseWebhookJson(rawBody, 'Stripe');
@@ -110,25 +143,55 @@ export function parseStripeWebhookPayload(rawBody: string): ParsedWebhookEvent {
     throw new BillingError(400, 'Stripe webhook missing id or type', 'INVALID_PAYLOAD');
   }
   if (!STRIPE_SUPPORTED_EVENTS.has(eventType)) {
-    return { ignored: true, providerEventId, eventType, creditsToGrant: 0 };
+    return {
+      ignored: true,
+      providerEventId,
+      eventType,
+      creditsToGrant: 0,
+      billingCycle: 'monthly',
+      isOneTimePack: false,
+    };
   }
 
   const obj = asPlainRecord(asPlainRecord(payload.data)?.object) ?? {};
-  const metadata =
-    asPlainRecord(obj.metadata) ??
-    asPlainRecord(asPlainRecord(obj.subscription_details)?.metadata) ??
-    {};
+  const metadata = extractStripeTenantMetadata(obj);
   const organizationId = asString(metadata.organizationId) ?? asString(obj.client_reference_id);
   if (!organizationId) {
     throw new BillingError(400, 'Stripe webhook missing organizationId metadata', 'MISSING_ORG');
   }
 
-  const planCode = asString(metadata.planCode);
+  const purchasedPlanCode = asString(metadata.planCode);
+  const planDef = getPlanDefinition(purchasedPlanCode);
+  const isOneTimePack = Boolean(planDef?.isOneTimeCreditPack);
   const billingCycle = parseBillingCycle(asString(metadata.billingCycle));
-  const isPaidEvent =
+
+  const isCreditGrantingEvent =
     eventType === 'invoice.paid' ||
-    (eventType === 'checkout.session.completed' && obj.payment_status === 'paid');
-  const creditsToGrant = isPaidEvent ? resolvePlanCreditsOptional(planCode, billingCycle) : 0;
+    (eventType === 'checkout.session.completed' &&
+      obj.mode === 'payment' &&
+      obj.payment_status === 'paid');
+  const creditsToGrant = isCreditGrantingEvent
+    ? resolvePlanCreditsOptional(purchasedPlanCode, billingCycle)
+    : 0;
+
+  let topUpIdempotencyKey: string | undefined;
+  if (isCreditGrantingEvent) {
+    const objId = asString(obj.id);
+    const paymentIntentId = asString(obj.payment_intent);
+    if (eventType === 'invoice.paid') {
+      topUpIdempotencyKey = objId
+        ? `billing:stripe:invoice:${objId}`
+        : paymentIntentId
+          ? `billing:stripe:pi:${paymentIntentId}`
+          : `billing:stripe:${providerEventId}`;
+    } else {
+      topUpIdempotencyKey = paymentIntentId
+        ? `billing:stripe:pi:${paymentIntentId}`
+        : objId
+          ? `billing:stripe:session:${objId}`
+          : `billing:stripe:${providerEventId}`;
+    }
+  }
 
   const rawAmount = obj.amount_paid ?? obj.amount_total;
   const amountMinor =
@@ -144,20 +207,26 @@ export function parseStripeWebhookPayload(rawBody: string): ParsedWebhookEvent {
   return {
     ignored: false,
     providerEventId,
+    topUpIdempotencyKey,
     eventType,
     organizationId,
     workspaceId: asString(metadata.workspaceId),
     creditsToGrant,
-    planCode,
-    subscriptionStatus: mapStripeSubscriptionStatus(eventType, obj),
+    billingCycle,
+    purchasedPlanCode,
+    isOneTimePack,
+    planCode: isOneTimePack ? undefined : purchasedPlanCode,
+    subscriptionStatus: isOneTimePack ? undefined : mapStripeSubscriptionStatus(eventType, obj),
     amountMinor,
     currency,
+    metadata: isOneTimePack && purchasedPlanCode ? { purchasedPlanCode } : undefined,
   };
 }
 
 /**
  * Parses and normalizes a signature-verified Razorpay webhook payload.
- * Prefers server-side PLAN_CATALOG INR pricing when computing the 18% GST SAC 998314 summary.
+ * Grants credits strictly on `payment.captured` / `subscription.charged` using canonical
+ * shared order_id/payment_id idempotency so `order.paid` + `payment.captured` never double-credit.
  */
 export function parseRazorpayWebhookPayload(
   rawBody: string,
@@ -167,11 +236,10 @@ export function parseRazorpayWebhookPayload(
   const payload = parseWebhookJson(rawBody, 'Razorpay');
   const eventType = asString(payload.event);
   const bodyPayload = asPlainRecord(payload.payload);
-  const entity =
-    asPlainRecord(asPlainRecord(bodyPayload?.payment)?.entity) ??
-    asPlainRecord(asPlainRecord(bodyPayload?.order)?.entity) ??
-    asPlainRecord(asPlainRecord(bodyPayload?.subscription)?.entity) ??
-    {};
+  const paymentEntity = asPlainRecord(asPlainRecord(bodyPayload?.payment)?.entity);
+  const orderEntity = asPlainRecord(asPlainRecord(bodyPayload?.order)?.entity);
+  const subscriptionEntity = asPlainRecord(asPlainRecord(bodyPayload?.subscription)?.entity);
+  const entity = paymentEntity ?? orderEntity ?? subscriptionEntity ?? {};
   const entityId = asString(entity.id);
   const providerEventId =
     asString(eventIdHeader) ??
@@ -182,27 +250,56 @@ export function parseRazorpayWebhookPayload(
     throw new BillingError(400, 'Razorpay webhook missing event or event id', 'INVALID_PAYLOAD');
   }
 
-  const subscriptionStatus = Object.prototype.hasOwnProperty.call(RAZORPAY_STATUS_MAP, eventType)
+  const mappedSubscriptionStatus = Object.prototype.hasOwnProperty.call(RAZORPAY_STATUS_MAP, eventType)
     ? RAZORPAY_STATUS_MAP[eventType]
     : undefined;
-  if (!subscriptionStatus) {
-    return { ignored: true, providerEventId, eventType, creditsToGrant: 0 };
+  if (!mappedSubscriptionStatus) {
+    return {
+      ignored: true,
+      providerEventId,
+      eventType,
+      creditsToGrant: 0,
+      billingCycle: 'monthly',
+      isOneTimePack: false,
+    };
   }
 
-  const notes = asPlainRecord(entity.notes) ?? {};
+  const noteCandidates = [
+    asPlainRecord(paymentEntity?.notes),
+    asPlainRecord(orderEntity?.notes),
+    asPlainRecord(subscriptionEntity?.notes),
+  ];
+  const notes =
+    noteCandidates.find((c) => c && asString(c.organizationId)) ??
+    noteCandidates.find((c) => c && Object.keys(c).length > 0) ??
+    {};
   const organizationId = asString(notes.organizationId);
   if (!organizationId) {
     throw new BillingError(400, 'Razorpay webhook missing organizationId note', 'MISSING_ORG');
   }
 
-  const planCode = asString(notes.planCode);
+  const purchasedPlanCode = asString(notes.planCode);
+  const catalogPlan = getPlanDefinition(purchasedPlanCode);
+  const isOneTimePack = Boolean(catalogPlan?.isOneTimeCreditPack);
   const billingCycle = parseBillingCycle(asString(notes.billingCycle));
-  const creditsToGrant =
-    subscriptionStatus === 'active' ? resolvePlanCreditsOptional(planCode, billingCycle) : 0;
 
+  const isCreditGrantingEvent =
+    eventType === 'payment.captured' || eventType === 'subscription.charged';
+  const creditsToGrant = isCreditGrantingEvent
+    ? resolvePlanCreditsOptional(purchasedPlanCode, billingCycle)
+    : 0;
+
+  const orderId = asString(paymentEntity?.order_id) ?? asString(orderEntity?.id);
+  const paymentId = asString(paymentEntity?.id);
+  const topUpIdempotencyKey = orderId
+    ? `billing:razorpay:order:${orderId}`
+    : paymentId
+      ? `billing:razorpay:payment:${paymentId}`
+      : `billing:razorpay:${providerEventId}`;
+
+  // Prefer authoritative catalog pricing when planCode is recognized; fall back to note only if absent.
   let gstSummary: IndiaGstInvoiceSummary | undefined;
   const rawBase = asString(notes.baseAmountPaise);
-  const catalogPlan = getPlanDefinition(planCode);
   const basePaise = catalogPlan
     ? resolvePlanQuote(catalogPlan.code, billingCycle, 'INR').baseAmountMinor
     : rawBase && /^\d+$/.test(rawBase)
@@ -214,23 +311,33 @@ export function parseRazorpayWebhookPayload(
     });
   }
 
+  const rawCurrency = asString(entity.currency)?.toUpperCase();
+  const currency =
+    rawCurrency && SUPPORTED_CURRENCY_SET.has(rawCurrency)
+      ? (rawCurrency as SupportedCurrency)
+      : undefined;
   const rawAmount = entity.amount;
   const amountMinor =
     typeof rawAmount === 'number' && Number.isInteger(rawAmount) && rawAmount >= 0
       ? rawAmount
-      : gstSummary?.totalPaise;
+      : undefined;
 
   return {
     ignored: false,
     providerEventId,
+    topUpIdempotencyKey,
     eventType,
     organizationId,
     workspaceId: asString(notes.workspaceId),
     creditsToGrant,
-    planCode,
-    subscriptionStatus,
+    billingCycle,
+    purchasedPlanCode,
+    isOneTimePack,
+    planCode: isOneTimePack ? undefined : purchasedPlanCode,
+    subscriptionStatus: isOneTimePack ? undefined : mappedSubscriptionStatus,
     amountMinor,
-    currency: 'INR',
+    currency,
     gstSummary,
+    metadata: isOneTimePack && purchasedPlanCode ? { purchasedPlanCode } : undefined,
   };
 }
