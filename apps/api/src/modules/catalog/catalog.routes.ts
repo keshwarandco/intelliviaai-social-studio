@@ -5,7 +5,6 @@ import {
   ApplyIndustryPackSchema,
   BrandKitService,
   CatalogError,
-  UpsertBrandKitSchema,
 } from './brand-kit.service.js';
 import { ListSubjectsQuerySchema, SubjectService } from './subject.service.js';
 
@@ -73,8 +72,11 @@ export function registerCatalogRoutes(
         if (!workspaceId) {
           return await reply.code(403).send({ error: 'Workspace context required' });
         }
-        const input = UpsertBrandKitSchema.parse(request.body);
-        const brandKit = await options.brandKitService.upsertBrandKit(workspaceId, input, userId);
+        const brandKit = await options.brandKitService.upsertBrandKit(
+          workspaceId,
+          request.body,
+          userId
+        );
         return await reply.code(200).send({ brandKit });
       } catch (err) {
         return handleRouteError(reply, err);

@@ -9,6 +9,11 @@ import {
   type SupportedCurrency,
 } from '@intellivia/shared';
 import {
+  FORBIDDEN_ATTRIBUTE_KEYS,
+  MAX_ATTRIBUTES_ARRAY_ITEMS,
+  MAX_ATTRIBUTES_DEPTH,
+  MAX_ATTRIBUTES_KEYS,
+  MAX_ATTRIBUTE_KEY_LENGTH,
   MarketingSubjectModel,
   SUBJECT_STATUSES,
   type MarketingSubjectDoc,
@@ -17,10 +22,6 @@ import {
 } from '../../models/marketing-subject.model.js';
 import { isValidObjectIdValue } from '../../plugins/tenant-plugin.js';
 import { CatalogError } from './brand-kit.service.js';
-
-const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const MAX_ATTRIBUTES_DEPTH = 5;
-const MAX_ATTRIBUTES_KEYS = 100;
 
 export interface SubjectPricing {
   amount: number;
@@ -128,6 +129,10 @@ function sanitizeAttributeValue(
       addIssue(issues, path, `Attributes nesting cannot exceed depth ${MAX_ATTRIBUTES_DEPTH}`);
       return undefined;
     }
+    if (value.length > MAX_ATTRIBUTES_ARRAY_ITEMS) {
+      addIssue(issues, path, `Attributes array cannot exceed ${MAX_ATTRIBUTES_ARRAY_ITEMS} items`);
+      return undefined;
+    }
     return value.map((item, idx) => sanitizeAttributeValue(item, [...path, idx], depth + 1, issues));
   }
   if (isPlainObject(value)) {
@@ -142,12 +147,16 @@ function sanitizeAttributeValue(
     }
     const clean: Record<string, unknown> = {};
     for (const key of keys) {
-      if (FORBIDDEN_RECORD_KEYS.has(key)) {
+      if (FORBIDDEN_ATTRIBUTE_KEYS.has(key)) {
         addIssue(issues, [...path, key], `Forbidden attribute key: ${key}`);
         continue;
       }
-      if (key.trim().length === 0 || key.length > 128) {
-        addIssue(issues, [...path, key], 'Attribute key must be between 1 and 128 characters');
+      if (key.trim().length === 0 || key.length > MAX_ATTRIBUTE_KEY_LENGTH) {
+        addIssue(
+          issues,
+          [...path, key],
+          `Attribute key must be between 1 and ${MAX_ATTRIBUTE_KEY_LENGTH} characters`
+        );
         continue;
       }
       const val = value[key];

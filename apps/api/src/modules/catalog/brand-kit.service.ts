@@ -1,11 +1,15 @@
 import { z } from 'zod';
 import {
+  AspectRatioSchema,
   BrandKitInputSchema,
+  BrandToneSchema,
   INDUSTRY_PACKS,
   IndustryPackIdSchema,
+  SupportedCurrencySchema,
   TargetCountrySchema,
   getIndustryPack,
   getRegulationProfile,
+  httpUrlSchema,
   type AspectRatio,
   type BrandTone,
   type IndustryPackDefinition,
@@ -28,6 +32,10 @@ export class CatalogError extends Error {
   }
 }
 
+const HEX_COLOR_SCHEMA = z
+  .string()
+  .regex(/^#[0-9A-Fa-f]{6}$/, 'Hex color like #0F172A required');
+
 export const UpsertBrandKitSchema = BrandKitInputSchema.extend({
   contentPillars: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
   suggestedSequences: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
@@ -36,6 +44,37 @@ export const UpsertBrandKitSchema = BrandKitInputSchema.extend({
   funnelTemplates: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
 });
 export type UpsertBrandKitInput = z.input<typeof UpsertBrandKitSchema>;
+
+export const UpdateBrandKitSchema = z.object({
+  brandName: z.string().trim().min(1).max(160).optional(),
+  primaryColor: HEX_COLOR_SCHEMA.optional(),
+  secondaryColor: HEX_COLOR_SCHEMA.nullish(),
+  accentColor: HEX_COLOR_SCHEMA.nullish(),
+  lightLogoUrl: httpUrlSchema.nullish(),
+  darkLogoUrl: httpUrlSchema.nullish(),
+  headingFont: z.string().trim().max(80).nullish(),
+  bodyFont: z.string().trim().max(80).nullish(),
+  watermarkEnabled: z.boolean().optional(),
+  defaultAspectRatios: z.array(AspectRatioSchema).min(1).optional(),
+  tone: BrandToneSchema.optional(),
+  targetAudiences: z.array(z.string().trim().min(1)).optional(),
+  valuePropositions: z.array(z.string().trim().min(1)).optional(),
+  proofPoints: z.array(z.string().trim().min(1)).optional(),
+  ctaStyles: z.array(z.string().trim().min(1)).optional(),
+  prohibitedClaims: z.array(z.string().trim().min(1)).optional(),
+  mandatoryDisclaimers: z.array(z.string().trim().min(1)).optional(),
+  aiDisclosureEnabled: z.boolean().optional(),
+  primaryLanguage: z.string().trim().min(2).max(16).optional(),
+  spellingVariant: z.enum(['en-GB', 'en-US']).optional(),
+  currency: SupportedCurrencySchema.optional(),
+  industryPackId: IndustryPackIdSchema.nullish(),
+  contentPillars: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
+  suggestedSequences: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
+  aiSystemPromptTemplate: z.string().trim().max(4000).nullish(),
+  posterArchetypes: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+  funnelTemplates: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+});
+export type UpdateBrandKitInput = z.input<typeof UpdateBrandKitSchema>;
 
 export const ApplyIndustryPackSchema = z
   .object({
@@ -97,10 +136,25 @@ export interface PublicBrandKit
   updatedAt: string;
 }
 
-export type UpsertBrandKitStoreData = Omit<
-  StoredBrandKit,
-  'id' | 'workspaceId' | 'createdAt' | 'updatedAt'
->;
+export interface BrandKitClearableFields {
+  secondaryColor?: string | null;
+  accentColor?: string | null;
+  lightLogoUrl?: string | null;
+  darkLogoUrl?: string | null;
+  headingFont?: string | null;
+  bodyFont?: string | null;
+  industryPackId?: IndustryPackId | null;
+  aiSystemPromptTemplate?: string | null;
+  updatedByUserId?: string | null;
+}
+
+export type UpsertBrandKitStoreData = Partial<
+  Omit<
+    StoredBrandKit,
+    'id' | 'workspaceId' | 'createdAt' | 'updatedAt' | keyof BrandKitClearableFields
+  >
+> &
+  BrandKitClearableFields;
 
 export interface BrandKitStore {
   findByWorkspaceId(workspaceId: string): Promise<StoredBrandKit | null>;
@@ -123,18 +177,29 @@ export interface BrandKitServiceOptions {
 
 type MappableBrandKitDoc = BrandKitDoc & { _id: { toHexString(): string } };
 
+function omitUndefined<T extends Record<string, unknown>>(obj: T): Partial<T> {
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      result[key] = value;
+    }
+  }
+  return result as Partial<T>;
+}
+
 function mapMongoBrandKit(doc: MappableBrandKitDoc): StoredBrandKit {
+  const updatedByUserId = doc.updatedByUserId?.toHexString();
   return {
     id: doc._id.toHexString(),
     workspaceId: doc.workspaceId.toHexString(),
     brandName: doc.brandName,
     primaryColor: doc.primaryColor,
-    secondaryColor: doc.secondaryColor,
-    accentColor: doc.accentColor,
-    lightLogoUrl: doc.lightLogoUrl,
-    darkLogoUrl: doc.darkLogoUrl,
-    headingFont: doc.headingFont,
-    bodyFont: doc.bodyFont,
+    ...(doc.secondaryColor !== undefined ? { secondaryColor: doc.secondaryColor } : {}),
+    ...(doc.accentColor !== undefined ? { accentColor: doc.accentColor } : {}),
+    ...(doc.lightLogoUrl !== undefined ? { lightLogoUrl: doc.lightLogoUrl } : {}),
+    ...(doc.darkLogoUrl !== undefined ? { darkLogoUrl: doc.darkLogoUrl } : {}),
+    ...(doc.headingFont !== undefined ? { headingFont: doc.headingFont } : {}),
+    ...(doc.bodyFont !== undefined ? { bodyFont: doc.bodyFont } : {}),
     watermarkEnabled: doc.watermarkEnabled,
     defaultAspectRatios: [...doc.defaultAspectRatios],
     tone: doc.tone,
@@ -148,13 +213,15 @@ function mapMongoBrandKit(doc: MappableBrandKitDoc): StoredBrandKit {
     primaryLanguage: doc.primaryLanguage,
     spellingVariant: doc.spellingVariant,
     currency: doc.currency,
-    industryPackId: doc.industryPackId,
+    ...(doc.industryPackId !== undefined ? { industryPackId: doc.industryPackId } : {}),
     contentPillars: [...(doc.contentPillars ?? [])],
     suggestedSequences: [...(doc.suggestedSequences ?? [])],
-    aiSystemPromptTemplate: doc.aiSystemPromptTemplate,
+    ...(doc.aiSystemPromptTemplate !== undefined
+      ? { aiSystemPromptTemplate: doc.aiSystemPromptTemplate }
+      : {}),
     posterArchetypes: [...(doc.posterArchetypes ?? [])],
     funnelTemplates: [...(doc.funnelTemplates ?? [])],
-    updatedByUserId: doc.updatedByUserId?.toHexString(),
+    ...(updatedByUserId !== undefined ? { updatedByUserId } : {}),
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
   };
@@ -174,14 +241,36 @@ export function createMongoBrandKitStore(): BrandKitStore {
       if (!isValidObjectIdValue(workspaceId)) {
         throw new CatalogError(400, 'Invalid workspaceId');
       }
-      const updated = await BrandKitModel.findOneAndUpdate(
-        { workspaceId },
-        {
-          $set: { ...data },
-          $setOnInsert: { workspaceId },
-        },
-        { new: true, upsert: true, runValidators: true }
-      ).lean();
+
+      const setPayload: Record<string, unknown> = {};
+      const unsetPayload: Record<string, 1> = {};
+      for (const [key, value] of Object.entries(data)) {
+        if (value === undefined) continue;
+        if (value === null) {
+          unsetPayload[key] = 1;
+        } else {
+          setPayload[key] = value;
+        }
+      }
+
+      const updateOp: Record<string, unknown> = {
+        $setOnInsert: { workspaceId },
+      };
+      if (Object.keys(setPayload).length > 0) {
+        updateOp.$set = setPayload;
+      }
+      if (Object.keys(unsetPayload).length > 0) {
+        updateOp.$unset = unsetPayload;
+      }
+      if (!updateOp.$set && !updateOp.$unset) {
+        updateOp.$set = { updatedAt: new Date() };
+      }
+
+      const updated = await BrandKitModel.findOneAndUpdate({ workspaceId }, updateOp, {
+        new: true,
+        upsert: true,
+        runValidators: true,
+      }).lean();
 
       if (!updated) {
         throw new CatalogError(500, 'Failed to persist brand kit');
@@ -258,43 +347,53 @@ export class BrandKitService {
 
   async upsertBrandKit(
     workspaceId: string,
-    input: UpsertBrandKitInput,
+    input: unknown,
     actorUserId?: string
   ): Promise<PublicBrandKit> {
-    const parsed = UpsertBrandKitSchema.parse(input);
     const existing = await this.store.findByWorkspaceId(workspaceId);
 
-    const stored = await this.store.upsertByWorkspaceId(workspaceId, {
-      brandName: parsed.brandName,
-      primaryColor: parsed.primaryColor,
-      secondaryColor: parsed.secondaryColor,
-      accentColor: parsed.accentColor,
-      lightLogoUrl: parsed.lightLogoUrl,
-      darkLogoUrl: parsed.darkLogoUrl,
-      headingFont: parsed.headingFont,
-      bodyFont: parsed.bodyFont,
-      watermarkEnabled: parsed.watermarkEnabled,
-      defaultAspectRatios: parsed.defaultAspectRatios,
-      tone: parsed.tone,
-      targetAudiences: parsed.targetAudiences,
-      valuePropositions: parsed.valuePropositions,
-      proofPoints: parsed.proofPoints,
-      ctaStyles: parsed.ctaStyles,
-      prohibitedClaims: parsed.prohibitedClaims,
-      mandatoryDisclaimers: parsed.mandatoryDisclaimers,
-      aiDisclosureEnabled: parsed.aiDisclosureEnabled,
-      primaryLanguage: parsed.primaryLanguage,
-      spellingVariant: parsed.spellingVariant,
-      currency: parsed.currency,
-      industryPackId: parsed.industryPackId ?? existing?.industryPackId,
-      contentPillars: parsed.contentPillars ?? existing?.contentPillars ?? [],
-      suggestedSequences: parsed.suggestedSequences ?? existing?.suggestedSequences ?? [],
-      aiSystemPromptTemplate: parsed.aiSystemPromptTemplate ?? existing?.aiSystemPromptTemplate,
-      posterArchetypes: parsed.posterArchetypes ?? existing?.posterArchetypes ?? [],
-      funnelTemplates: parsed.funnelTemplates ?? existing?.funnelTemplates ?? [],
-      updatedByUserId: actorUserId,
-    });
+    if (!existing) {
+      const parsed = UpsertBrandKitSchema.parse(input);
+      const createData: UpsertBrandKitStoreData = omitUndefined({
+        brandName: parsed.brandName,
+        primaryColor: parsed.primaryColor,
+        secondaryColor: parsed.secondaryColor,
+        accentColor: parsed.accentColor,
+        lightLogoUrl: parsed.lightLogoUrl,
+        darkLogoUrl: parsed.darkLogoUrl,
+        headingFont: parsed.headingFont,
+        bodyFont: parsed.bodyFont,
+        watermarkEnabled: parsed.watermarkEnabled,
+        defaultAspectRatios: parsed.defaultAspectRatios,
+        tone: parsed.tone,
+        targetAudiences: parsed.targetAudiences,
+        valuePropositions: parsed.valuePropositions,
+        proofPoints: parsed.proofPoints,
+        ctaStyles: parsed.ctaStyles,
+        prohibitedClaims: parsed.prohibitedClaims,
+        mandatoryDisclaimers: parsed.mandatoryDisclaimers,
+        aiDisclosureEnabled: parsed.aiDisclosureEnabled,
+        primaryLanguage: parsed.primaryLanguage,
+        spellingVariant: parsed.spellingVariant,
+        currency: parsed.currency,
+        industryPackId: parsed.industryPackId,
+        contentPillars: parsed.contentPillars ?? [],
+        suggestedSequences: parsed.suggestedSequences ?? [],
+        aiSystemPromptTemplate: parsed.aiSystemPromptTemplate,
+        posterArchetypes: parsed.posterArchetypes ?? [],
+        funnelTemplates: parsed.funnelTemplates ?? [],
+        updatedByUserId: actorUserId,
+      });
+      const stored = await this.store.upsertByWorkspaceId(workspaceId, createData);
+      return toPublicBrandKit(stored);
+    }
 
+    const parsed = UpdateBrandKitSchema.parse(input);
+    const updateData: UpsertBrandKitStoreData = omitUndefined({
+      ...parsed,
+      ...(actorUserId !== undefined ? { updatedByUserId: actorUserId } : {}),
+    });
+    const stored = await this.store.upsertByWorkspaceId(workspaceId, updateData);
     return toPublicBrandKit(stored);
   }
 
@@ -347,7 +446,7 @@ export class BrandKitService {
       industryPackId: pack.id,
     });
 
-    const stored = await this.store.upsertByWorkspaceId(workspaceId, {
+    const payload: UpsertBrandKitStoreData = omitUndefined({
       ...seedDefaults,
       contentPillars: [...pack.contentPillars],
       suggestedSequences: [...pack.suggestedSequences],
@@ -356,6 +455,8 @@ export class BrandKitService {
       funnelTemplates: [...pack.funnelTemplates],
       updatedByUserId: actorUserId,
     });
+
+    const stored = await this.store.upsertByWorkspaceId(workspaceId, payload);
 
     return {
       brandKit: toPublicBrandKit(stored),

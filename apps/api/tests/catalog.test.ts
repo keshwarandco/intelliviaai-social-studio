@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
 import mongoose from 'mongoose';
@@ -7,6 +7,7 @@ import { BrandKitModel } from '../src/models/brand-kit.model.js';
 import { MarketingSubjectModel } from '../src/models/marketing-subject.model.js';
 import {
   BrandKitService,
+  createMongoBrandKitStore,
   type BrandKitStore,
   type StoredBrandKit,
 } from '../src/modules/catalog/brand-kit.service.js';
@@ -29,24 +30,43 @@ function createInMemoryBrandKitStore(): BrandKitStore & { records: Map<string, S
     async upsertByWorkspaceId(workspaceId, data) {
       const existing = records.get(workspaceId);
       const now = new Date();
-      const stored: StoredBrandKit = {
-        id: existing?.id ?? new mongoose.Types.ObjectId().toHexString(),
-        workspaceId,
-        ...data,
-        defaultAspectRatios: [...data.defaultAspectRatios],
-        targetAudiences: [...data.targetAudiences],
-        valuePropositions: [...data.valuePropositions],
-        proofPoints: [...data.proofPoints],
-        ctaStyles: [...data.ctaStyles],
-        prohibitedClaims: [...data.prohibitedClaims],
-        mandatoryDisclaimers: [...data.mandatoryDisclaimers],
-        contentPillars: [...data.contentPillars],
-        suggestedSequences: [...data.suggestedSequences],
-        posterArchetypes: [...data.posterArchetypes],
-        funnelTemplates: [...data.funnelTemplates],
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      };
+      const base: Record<string, unknown> = existing
+        ? { ...existing }
+        : {
+            id: new mongoose.Types.ObjectId().toHexString(),
+            workspaceId,
+            primaryColor: '#0F172A',
+            watermarkEnabled: false,
+            defaultAspectRatios: ['1:1', '4:5'],
+            tone: 'authoritative',
+            targetAudiences: [],
+            valuePropositions: [],
+            proofPoints: [],
+            ctaStyles: [],
+            prohibitedClaims: [],
+            mandatoryDisclaimers: [],
+            aiDisclosureEnabled: false,
+            primaryLanguage: 'en-GB',
+            spellingVariant: 'en-GB',
+            currency: 'GBP',
+            contentPillars: [],
+            suggestedSequences: [],
+            posterArchetypes: [],
+            funnelTemplates: [],
+            createdAt: now,
+          };
+
+      for (const [key, value] of Object.entries(data)) {
+        if (value === undefined) continue;
+        if (value === null) {
+          delete base[key];
+        } else {
+          base[key] = Array.isArray(value) ? [...value] : value;
+        }
+      }
+      base.updatedAt = now;
+
+      const stored = base as unknown as StoredBrandKit;
       records.set(workspaceId, stored);
       return { ...stored };
     },
@@ -235,12 +255,78 @@ describe('BrandKit + polymorphic MarketingSubject catalog', () => {
     });
     await expect(validSubject.validate()).resolves.toBeUndefined();
   });
+
+  it('aligns validateSubjectByType and MarketingSubjectModel.validate() on nested arrays, limits, and unsafe values', async () => {
+    const wsId = new mongoose.Types.ObjectId();
+    const nestedArrayInput = {
+      subjectType: 'profession_consultation' as const,
+      title: 'Physiotherapy Session',
+      attributes: { slots: [['09:00', '10:00'], ['14:00', '15:00']] },
+    };
+
+    const validated = validateSubjectByType(nestedArrayInput);
+    expect(validated.attributes.slots).toEqual([
+      ['09:00', '10:00'],
+      ['14:00', '15:00'],
+    ]);
+
+    const docWithNestedArrays = new MarketingSubjectModel({
+      workspaceId: wsId,
+      ...validated,
+    });
+    await expect(docWithNestedArrays.validate()).resolves.toBeUndefined();
+
+    // Reject prototype keys inside nested arrays in both service and Mongoose model
+    const nestedProtoInArray = {
+      subjectType: 'service' as const,
+      title: 'Unsafe Nested Array',
+      attributes: {
+        items: [[JSON.parse('{"constructor":{"bad":true}}')]],
+      },
+    };
+    expect(() => validateSubjectByType(nestedProtoInArray)).toThrow();
+    await expect(
+      new MarketingSubjectModel({
+        workspaceId: wsId,
+        ...nestedProtoInArray,
+      }).validate()
+    ).rejects.toBeDefined();
+
+    // Reject non-finite numbers inside nested arrays in both service and Mongoose model
+    const nestedNaNInArray = {
+      subjectType: 'service' as const,
+      title: 'Unsafe Number In Array',
+      attributes: { matrix: [[1, Number.NaN]] },
+    };
+    expect(() => validateSubjectByType(nestedNaNInArray)).toThrow();
+    await expect(
+      new MarketingSubjectModel({
+        workspaceId: wsId,
+        ...nestedNaNInArray,
+      }).validate()
+    ).rejects.toBeDefined();
+
+    // Reject excessive nesting depth (> 5) in both service and Mongoose model
+    const tooDeepArrays = {
+      subjectType: 'service' as const,
+      title: 'Too Deep Nested Array',
+      attributes: { deep: [[[[['too-deep']]]]] },
+    };
+    expect(() => validateSubjectByType(tooDeepArrays)).toThrow();
+    await expect(
+      new MarketingSubjectModel({
+        workspaceId: wsId,
+        ...tooDeepArrays,
+      }).validate()
+    ).rejects.toBeDefined();
+  });
 });
 
 describe('Catalog HTTP routes, IndustryPack seeding, RBAC, and tenant isolation', () => {
   const appsToClose: Array<{ close: () => Promise<void> }> = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     while (appsToClose.length > 0) {
       await appsToClose.pop()?.close();
     }
@@ -512,6 +598,44 @@ describe('Catalog HTTP routes, IndustryPack seeding, RBAC, and tenant isolation'
     expect(putRes.json().brandKit.brandName).toBe('Alpha Dental Clinic');
     expect(putRes.json().brandKit.primaryColor).toBe('#1E3A8A');
     expect(putRes.json().brandKit.contentPillars).toContain('Patient Education');
+    expect(putRes.json().brandKit.prohibitedClaims).toContain('guaranteed cure');
+    expect(putRes.json().brandKit.mandatoryDisclaimers.length).toBeGreaterThan(0);
+    expect(putRes.json().brandKit.aiDisclosureEnabled).toBe(true);
+
+    // Partial PUT omitting compliance guardrails & brandName preserves pack-seeded guardrails, tone, currency, and contentPillars
+    const partialPutRes = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/brand-kit',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        primaryColor: '#123456',
+      },
+    });
+    expect(partialPutRes.statusCode).toBe(200);
+    const partialKit = partialPutRes.json().brandKit;
+    expect(partialKit.primaryColor).toBe('#123456');
+    expect(partialKit.brandName).toBe('Alpha Dental Clinic');
+    expect(partialKit.lightLogoUrl).toBe('https://cdn.example.com/alpha-light.png');
+    expect(partialKit.tone).toBe('clinical');
+    expect(partialKit.currency).toBe('GBP');
+    expect(partialKit.aiDisclosureEnabled).toBe(true);
+    expect(partialKit.prohibitedClaims).toContain('guaranteed cure');
+    expect(partialKit.mandatoryDisclaimers.length).toBeGreaterThan(0);
+    expect(partialKit.contentPillars).toContain('Patient Education');
+
+    // Explicit null clears optional fields like lightLogoUrl while preserving everything else
+    const clearLogoRes = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/brand-kit',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        lightLogoUrl: null,
+      },
+    });
+    expect(clearLogoRes.statusCode).toBe(200);
+    expect(clearLogoRes.json().brandKit.lightLogoUrl).toBeUndefined();
+    expect(clearLogoRes.json().brandKit.primaryColor).toBe('#123456');
+    expect(clearLogoRes.json().brandKit.prohibitedClaims).toContain('guaranteed cure');
 
     // Workspace B still has no BrandKit and cannot read Workspace A's BrandKit via header tampering
     const crossHeaderRes = await app.inject({
@@ -696,5 +820,158 @@ describe('Catalog HTTP routes, IndustryPack seeding, RBAC, and tenant isolation'
         })
       ).statusCode
     ).toBe(404);
+  });
+
+  it('createMongoBrandKitStore omits undefined from $set, uses $unset on null, and matches in-memory store behavior', async () => {
+    const wsId = new mongoose.Types.ObjectId().toHexString();
+    const actorId = new mongoose.Types.ObjectId().toHexString();
+    const wsDefaults = async () => ({
+      name: 'Alpha Healthcare',
+      country: 'GB' as const,
+      currency: 'GBP' as const,
+      locale: 'en-GB',
+    });
+
+    const recordedUpdates: Array<Record<string, unknown>> = [];
+    const mongoDocs = new Map<string, Record<string, unknown>>();
+
+    vi.spyOn(BrandKitModel, 'findOne').mockImplementation((filter: Record<string, unknown>) => {
+      const key = String(filter.workspaceId);
+      const doc = mongoDocs.get(key) ?? null;
+      return {
+        lean: async () => (doc ? { ...doc } : null),
+      } as unknown as ReturnType<typeof BrandKitModel.findOne>;
+    });
+
+    vi.spyOn(BrandKitModel, 'findOneAndUpdate').mockImplementation(
+      (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+        recordedUpdates.push(update);
+        const key = String(filter.workspaceId);
+        const existing = mongoDocs.get(key);
+        const now = new Date();
+        const next: Record<string, unknown> = existing
+          ? { ...existing }
+          : {
+              _id: new mongoose.Types.ObjectId(),
+              workspaceId: new mongoose.Types.ObjectId(key),
+              watermarkEnabled: false,
+              defaultAspectRatios: ['1:1', '4:5'],
+              tone: 'authoritative',
+              targetAudiences: [],
+              valuePropositions: [],
+              proofPoints: [],
+              ctaStyles: [],
+              prohibitedClaims: [],
+              mandatoryDisclaimers: [],
+              aiDisclosureEnabled: false,
+              primaryLanguage: 'en-GB',
+              spellingVariant: 'en-GB',
+              currency: 'GBP',
+              contentPillars: [],
+              suggestedSequences: [],
+              posterArchetypes: [],
+              funnelTemplates: [],
+              createdAt: now,
+            };
+
+        const setOnInsert = update.$setOnInsert as Record<string, unknown> | undefined;
+        if (!existing && setOnInsert) {
+          for (const [k, v] of Object.entries(setOnInsert)) {
+            if (k === 'workspaceId' && typeof v === 'string') {
+              next[k] = new mongoose.Types.ObjectId(v);
+            } else {
+              next[k] = v;
+            }
+          }
+        }
+        const setObj = update.$set as Record<string, unknown> | undefined;
+        if (setObj) {
+          for (const [k, v] of Object.entries(setObj)) {
+            if (k === 'updatedByUserId' && typeof v === 'string') {
+              next[k] = new mongoose.Types.ObjectId(v);
+            } else {
+              next[k] = Array.isArray(v) ? [...v] : v;
+            }
+          }
+        }
+        const unsetObj = update.$unset as Record<string, unknown> | undefined;
+        if (unsetObj) {
+          for (const k of Object.keys(unsetObj)) {
+            delete next[k];
+          }
+        }
+        next.updatedAt = now;
+        mongoDocs.set(key, next);
+        return {
+          lean: async () => ({ ...next }),
+        } as unknown as ReturnType<typeof BrandKitModel.findOneAndUpdate>;
+      }
+    );
+
+    const mongoService = new BrandKitService({
+      store: createMongoBrandKitStore(),
+      getWorkspaceDefaults: wsDefaults,
+    });
+    const memoryService = new BrandKitService({
+      store: createInMemoryBrandKitStore(),
+      getWorkspaceDefaults: wsDefaults,
+    });
+
+    const mongoPack = await mongoService.applyIndustryPack(wsId, { packId: 'healthcare_clinic' }, actorId);
+    const memoryPack = await memoryService.applyIndustryPack(wsId, { packId: 'healthcare_clinic' }, actorId);
+
+    // Partial update setting primaryColor + lightLogoUrl while omitting compliance guardrails
+    const mongoUpdated = await mongoService.upsertBrandKit(
+      wsId,
+      {
+        primaryColor: '#123456',
+        lightLogoUrl: 'https://cdn.example.com/logo.png',
+      } as unknown as Parameters<BrandKitService['upsertBrandKit']>[1],
+      actorId
+    );
+    const memoryUpdated = await memoryService.upsertBrandKit(
+      wsId,
+      {
+        primaryColor: '#123456',
+        lightLogoUrl: 'https://cdn.example.com/logo.png',
+      } as unknown as Parameters<BrandKitService['upsertBrandKit']>[1],
+      actorId
+    );
+
+    // Clear lightLogoUrl explicitly via null
+    const mongoCleared = await mongoService.upsertBrandKit(
+      wsId,
+      { lightLogoUrl: null } as unknown as Parameters<BrandKitService['upsertBrandKit']>[1],
+      actorId
+    );
+    const memoryCleared = await memoryService.upsertBrandKit(
+      wsId,
+      { lightLogoUrl: null } as unknown as Parameters<BrandKitService['upsertBrandKit']>[1],
+      actorId
+    );
+
+    // Assert zero undefined values ever entered $set across all operations
+    expect(recordedUpdates).toHaveLength(3);
+    for (const updateOp of recordedUpdates) {
+      const setPayload = updateOp.$set as Record<string, unknown> | undefined;
+      if (setPayload) {
+        for (const [key, val] of Object.entries(setPayload)) {
+          expect(val, `$set.${key} must not be undefined`).not.toBeUndefined();
+        }
+      }
+    }
+
+    // Assert the clear call used $unset: { lightLogoUrl: 1 } and omitted lightLogoUrl from $set
+    expect(recordedUpdates[2].$unset).toEqual({ lightLogoUrl: 1 });
+    expect((recordedUpdates[2].$set as Record<string, unknown> | undefined)?.lightLogoUrl).toBeUndefined();
+
+    // Assert Mongo and in-memory stores produce identical public BrandKit states (ignoring generated id/timestamps)
+    const normalize = ({ id: _i, createdAt: _c, updatedAt: _u, ...rest }: typeof mongoPack.brandKit) => rest;
+    expect(normalize(mongoPack.brandKit)).toEqual(normalize(memoryPack.brandKit));
+    expect(normalize(mongoUpdated)).toEqual(normalize(memoryUpdated));
+    expect(normalize(mongoCleared)).toEqual(normalize(memoryCleared));
+    expect(mongoCleared.lightLogoUrl).toBeUndefined();
+    expect(mongoCleared.prohibitedClaims).toContain('guaranteed cure');
+    expect(mongoCleared.aiDisclosureEnabled).toBe(true);
   });
 });

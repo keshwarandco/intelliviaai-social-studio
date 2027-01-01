@@ -14,42 +14,64 @@ export type SubjectStatus = (typeof SUBJECT_STATUSES)[number];
 export const BILLING_PERIODS = ['one_time', 'monthly', 'annual', 'per_session'] as const;
 export type SubjectBillingPeriod = (typeof BILLING_PERIODS)[number];
 
-const FORBIDDEN_ATTRIBUTE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export const FORBIDDEN_ATTRIBUTE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+export const MAX_ATTRIBUTES_DEPTH = 5;
+export const MAX_ATTRIBUTES_KEYS = 100;
+export const MAX_ATTRIBUTES_ARRAY_ITEMS = 100;
+export const MAX_ATTRIBUTE_KEY_LENGTH = 128;
 
 function isOptionalHttpUrl(value: string | undefined): boolean {
   if (value === undefined) return true;
   return httpUrlSchema.safeParse(value).success;
 }
 
-function isSafeAttributesRecord(value: unknown, depth = 0): boolean {
-  if (depth > 5) return false;
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
+export function isSafeAttributesValue(value: unknown, depth = 0): boolean {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+    return true;
   }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    return false;
+  if (typeof value === 'number') {
+    return Number.isFinite(value);
   }
-  const keys = Object.getOwnPropertyNames(value);
-  if (keys.length > 100) return false;
-  for (const key of keys) {
-    if (FORBIDDEN_ATTRIBUTE_KEYS.has(key)) {
-      return false;
-    }
-    const child = (value as Record<string, unknown>)[key];
-    if (Array.isArray(child)) {
-      for (const item of child) {
-        if (typeof item === 'object' && item !== null && !isSafeAttributesRecord(item, depth + 1)) {
-          return false;
-        }
-      }
-    } else if (typeof child === 'object' && child !== null) {
-      if (!isSafeAttributesRecord(child, depth + 1)) {
+  if (Array.isArray(value)) {
+    if (depth >= MAX_ATTRIBUTES_DEPTH) return false;
+    if (value.length > MAX_ATTRIBUTES_ARRAY_ITEMS) return false;
+    for (const item of value) {
+      if (!isSafeAttributesValue(item, depth + 1)) {
         return false;
       }
     }
+    return true;
   }
-  return true;
+  if (typeof value === 'object') {
+    if (depth >= MAX_ATTRIBUTES_DEPTH) return false;
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      return false;
+    }
+    const keys = Object.getOwnPropertyNames(value);
+    if (keys.length > MAX_ATTRIBUTES_KEYS) return false;
+    for (const key of keys) {
+      if (FORBIDDEN_ATTRIBUTE_KEYS.has(key)) {
+        return false;
+      }
+      if (key.trim().length === 0 || key.length > MAX_ATTRIBUTE_KEY_LENGTH) {
+        return false;
+      }
+      const child = (value as Record<string, unknown>)[key];
+      if (child !== undefined && !isSafeAttributesValue(child, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function isSafeAttributesRecord(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  return isSafeAttributesValue(value, 0);
 }
 
 export interface SubjectPricingDoc {
