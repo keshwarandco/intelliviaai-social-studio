@@ -347,14 +347,33 @@ export function createLegacyIntakeOps(ctx: LegacyOpsContext) {
       if (!form || form.status !== 'active') {
         throw new LegacyBridgeError(404, 'Active form not found');
       }
-      if (parsed.token && form.token && parsed.token !== form.token) {
-        throw new LegacyBridgeError(403, 'Invalid form token');
+
+      const formToken =
+        typeof form.token === 'string' && form.token.length > 0 ? form.token : undefined;
+      const tokenMatched = Boolean(
+        formToken &&
+          (parsed.token !== undefined
+            ? parsed.token === formToken
+            : parsed.formId === formToken)
+      );
+      if (formToken && !tokenMatched) {
+        throw new LegacyBridgeError(403, 'Invalid or missing form token');
+      }
+
+      const formLeadId =
+        typeof form.leadId === 'string' && form.leadId.trim().length > 0
+          ? form.leadId.trim()
+          : undefined;
+      if (formLeadId && parsed.leadId !== undefined && parsed.leadId !== formLeadId) {
+        throw new LegacyBridgeError(403, 'Form does not match target lead');
+      }
+      if (!formLeadId && parsed.leadId !== undefined && !tokenMatched) {
+        throw new LegacyBridgeError(403, 'Form token is required to target a lead');
       }
 
       const current = ctx.now();
       const nowIso = current.toISOString();
-      const targetLeadId =
-        parsed.leadId ?? (typeof form.leadId === 'string' ? form.leadId : undefined);
+      const targetLeadId = formLeadId ?? (tokenMatched ? parsed.leadId : undefined);
 
       const submission = await ctx.store.insert(
         ws.workspaceId,

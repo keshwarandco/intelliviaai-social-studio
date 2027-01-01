@@ -112,6 +112,8 @@ export function createMongoLegacyStore(): LegacyStore {
       const wsId = toObjectId(workspaceId, 'workspaceId');
       const cleanPatch = sanitizePlainObject(patch);
       delete cleanPatch.id;
+      delete cleanPatch._id;
+      delete cleanPatch.__v;
       delete cleanPatch.workspaceId;
       delete cleanPatch.organizationId;
 
@@ -228,6 +230,8 @@ export function createMongoLegacyStore(): LegacyStore {
       const ops = records.map((raw) => {
         const clean = sanitizePlainObject({ ...raw });
         const { id, ...rest } = clean;
+        delete (rest as Record<string, unknown>)._id;
+        delete (rest as Record<string, unknown>).__v;
         delete (rest as Record<string, unknown>).workspaceId;
         delete (rest as Record<string, unknown>).organizationId;
         return {
@@ -242,11 +246,12 @@ export function createMongoLegacyStore(): LegacyStore {
               },
             },
             upsert: true,
+            timestamps: false,
           },
         };
       });
 
-      const result = await model.bulkWrite(ops, { ordered: false });
+      const result = await model.bulkWrite(ops, { ordered: false, timestamps: false });
       return { insertedCount: result.upsertedCount ?? 0 };
     },
   };

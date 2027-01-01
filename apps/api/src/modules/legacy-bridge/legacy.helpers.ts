@@ -136,24 +136,78 @@ export class SlidingWindowRateLimiter {
   private readonly buckets = new Map<string, number[]>();
   private readonly maxRequests: number;
   private readonly windowMs: number;
+  private readonly maxBuckets: number;
   private readonly now: () => number;
+  private lastSweepAt: number;
 
-  constructor(options: { maxRequests: number; windowMs: number; now?: () => number }) {
+  constructor(options: {
+    maxRequests: number;
+    windowMs: number;
+    maxBuckets?: number;
+    now?: () => number;
+  }) {
     this.maxRequests = options.maxRequests;
     this.windowMs = options.windowMs;
+    this.maxBuckets = Math.max(1, options.maxBuckets ?? 10_000);
     this.now = options.now ?? (() => Date.now());
+    this.lastSweepAt = this.now();
+  }
+
+  get size(): number {
+    return this.buckets.size;
   }
 
   consume(key: string): boolean {
     const current = this.now();
     const cutoff = current - this.windowMs;
-    const timestamps = (this.buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+
+    if (
+      current < this.lastSweepAt ||
+      current - this.lastSweepAt >= this.windowMs ||
+      (!this.buckets.has(key) && this.buckets.size >= this.maxBuckets)
+    ) {
+      this.sweepExpired(cutoff, current);
+    }
+
+    const hadKey = this.buckets.has(key);
+    const existing = this.buckets.get(key);
+    const timestamps = existing ? existing.filter((ts) => ts > cutoff) : [];
+
+    if (hadKey && timestamps.length === 0) {
+      this.buckets.delete(key);
+    }
+
     if (timestamps.length >= this.maxRequests) {
-      this.buckets.set(key, timestamps);
+      if (timestamps.length > 0) {
+        this.buckets.delete(key);
+        this.buckets.set(key, timestamps);
+      }
       return false;
     }
+
+    if (!this.buckets.has(key)) {
+      while (this.buckets.size >= this.maxBuckets) {
+        const oldestKey = this.buckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.buckets.delete(oldestKey);
+      }
+    }
+
     timestamps.push(current);
+    this.buckets.delete(key);
     this.buckets.set(key, timestamps);
     return true;
+  }
+
+  private sweepExpired(cutoff: number, current: number): void {
+    for (const [bucketKey, timestamps] of this.buckets.entries()) {
+      const active = timestamps.filter((ts) => ts > cutoff);
+      if (active.length === 0) {
+        this.buckets.delete(bucketKey);
+      } else if (active.length !== timestamps.length) {
+        this.buckets.set(bucketKey, active);
+      }
+    }
+    this.lastSweepAt = current;
   }
 }

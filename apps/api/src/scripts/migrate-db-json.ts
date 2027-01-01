@@ -45,8 +45,9 @@ function normalizeCollectionEntries(
   collection: LegacyCollectionName,
   rawValue: unknown
 ): LegacyRecord[] {
+  const deduped = new Map<string, LegacyRecord>();
+
   if (Array.isArray(rawValue)) {
-    const records: LegacyRecord[] = [];
     for (const item of rawValue) {
       if (!isPlainObject(item)) continue;
       const clean = sanitizePlainObject(item);
@@ -55,13 +56,12 @@ function normalizeCollectionEntries(
         typeof rawId === 'string' && rawId.trim().length > 0
           ? rawId.trim()
           : deterministicFallbackId(collection, clean);
-      records.push({ ...clean, id });
+      deduped.set(id, { ...clean, id });
     }
-    return records;
+    return Array.from(deduped.values());
   }
 
   if (isPlainObject(rawValue)) {
-    const records: LegacyRecord[] = [];
     for (const [mapKey, mapVal] of Object.entries(rawValue)) {
       if (mapKey === '__proto__' || mapKey === 'constructor' || mapKey === 'prototype') {
         continue;
@@ -69,9 +69,9 @@ function normalizeCollectionEntries(
       const base = isPlainObject(mapVal) ? sanitizePlainObject(mapVal) : { value: mapVal };
       const rawId = base.id;
       const id = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : mapKey;
-      records.push({ ...base, id });
+      deduped.set(id, { ...base, id });
     }
-    return records;
+    return Array.from(deduped.values());
   }
 
   return [];

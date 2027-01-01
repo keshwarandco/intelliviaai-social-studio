@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import mongoose from 'mongoose';
 import {
   buildLegacyTestApp,
   buildLegacyTestHarness,
@@ -7,9 +8,11 @@ import {
   FLAGSHIP_OWNER_PASSWORD,
 } from './helpers/legacy-test-app.js';
 import { migrateLegacyDbJson } from '../src/scripts/migrate-db-json.js';
-import { LEGACY_MODELS } from '../src/models/legacy-records.model.js';
+import { LEGACY_MODELS, LegacyLeadModel } from '../src/models/legacy-records.model.js';
 import { OutboxEventModel } from '../src/models/outbox-event.model.js';
 import { MissingTenantScopeError } from '../src/plugins/tenant-plugin.js';
+import { SlidingWindowRateLimiter } from '../src/modules/legacy-bridge/legacy.helpers.js';
+import { createMongoLegacyStore } from '../src/modules/legacy-bridge/legacy.store.js';
 
 describe('api.intelliviaai.com 32-route bridge & db.json migration', () => {
   it('accepts POST /api/leads from https://intelliviaai.com without Turnstile and preserves customFields', async () => {
@@ -700,5 +703,232 @@ describe('api.intelliviaai.com 32-route bridge & db.json migration', () => {
     expect(res1.migratedCounts.integration_checks).toBe(1);
     expect(res2.migratedCounts.circuit_breakers).toBe(0);
     expect(res2.migratedCounts.integration_checks).toBe(0);
+  });
+
+  it('rejects unauthenticated POST /api/submissions missing/mismatched token or mismatched leadId, while supporting formId=form.token', async () => {
+    const { app, ownerToken, legacyStore, wsId } = await buildLegacyTestHarness();
+
+    const targetLead = await app.inject({
+      method: 'POST',
+      url: '/api/leads',
+      headers: { origin: 'https://intelliviaai.com' },
+      payload: { contact: 'Target Lead', email: 'target@brand.com', budget: '$50k' },
+    });
+    const targetLeadId = targetLead.json().id;
+
+    const victimLead = await app.inject({
+      method: 'POST',
+      url: '/api/leads',
+      headers: { origin: 'https://intelliviaai.com' },
+      payload: { contact: 'Victim Lead', email: 'victim@brand.com', budget: '$50k' },
+    });
+    const victimLeadId = victimLead.json().id;
+
+    await legacyStore.upsertMany(wsId, 'queue', [
+      { id: 'JOB-target-1', type: 'intake_nudge_step1', status: 'pending', leadId: targetLeadId },
+      { id: 'JOB-victim-1', type: 'intake_nudge_step1', status: 'pending', leadId: victimLeadId },
+    ]);
+
+    const formRes = await app.inject({
+      method: 'POST',
+      url: '/api/forms',
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: {
+        title: 'Protected Intake',
+        status: 'active',
+        leadId: targetLeadId,
+        settings: { linkedRecord: { mapping: { monthly_budget: 'budget' } } },
+      },
+    });
+    expect(formRes.statusCode).toBe(201);
+    const form = formRes.json();
+
+    // 1. Omitting token when form.token is set (and passing form.id) -> 403
+    const missingTokenRes = await app.inject({
+      method: 'POST',
+      url: '/api/submissions',
+      headers: { origin: 'https://intelliviaai.com' },
+      payload: {
+        formId: form.id,
+        leadId: victimLeadId,
+        answers: { monthly_budget: '$500k' },
+      },
+    });
+    expect(missingTokenRes.statusCode).toBe(403);
+
+    // 2. Valid token with mismatched leadId when form.leadId is set -> 403
+    const mismatchedLeadRes = await app.inject({
+      method: 'POST',
+      url: '/api/submissions',
+      headers: { origin: 'https://intelliviaai.com' },
+      payload: {
+        formId: form.id,
+        token: form.token,
+        leadId: victimLeadId,
+        answers: { monthly_budget: '$500k' },
+      },
+    });
+    expect(mismatchedLeadRes.statusCode).toBe(403);
+
+    // 3. Token-URL submission ({ formId: form.token, answers } without repeating token) -> 403 if token wrong, 201 if omitted
+    const wrongExplicitTokenRes = await app.inject({
+      method: 'POST',
+      url: '/api/submissions',
+      headers: { origin: 'https://intelliviaai.com' },
+      payload: {
+        formId: form.token,
+        token: 'wrong-token',
+        answers: { monthly_budget: '$500k' },
+      },
+    });
+    expect(wrongExplicitTokenRes.statusCode).toBe(403);
+
+    const tokenUrlRes = await app.inject({
+      method: 'POST',
+      url: '/api/submissions',
+      headers: { origin: 'https://intelliviaai.com' },
+      payload: {
+        formId: form.token,
+        answers: { monthly_budget: '$250k' },
+      },
+    });
+    expect(tokenUrlRes.statusCode).toBe(201);
+    expect(tokenUrlRes.json().lead.id).toBe(targetLeadId);
+    expect(tokenUrlRes.json().lead.budget).toBe('$250k');
+
+    // Victim lead and its pending nudge job remain untouched
+    const victimAfter = await legacyStore.findById(wsId, 'leads', victimLeadId);
+    expect(victimAfter?.budget).toBe('$50k');
+    const jobsAfter = await legacyStore.list(wsId, 'queue');
+    expect(jobsAfter.find((j) => j.id === 'JOB-victim-1')?.status).toBe('pending');
+    expect(jobsAfter.find((j) => j.id === 'JOB-target-1')?.status).toBe('cancelled');
+
+    // 4. Legacy form with NO form.token and NO form.leadId rejects unauthenticated parsed.leadId targeting
+    await legacyStore.insert(wsId, 'forms', {
+      id: 'F-legacy-no-token',
+      title: 'Legacy Unprotected Form',
+      status: 'active',
+      settings: { linkedRecord: { mapping: { monthly_budget: 'budget' } } },
+    });
+    const legacyTargetingRes = await app.inject({
+      method: 'POST',
+      url: '/api/submissions',
+      headers: { origin: 'https://intelliviaai.com' },
+      payload: {
+        formId: 'F-legacy-no-token',
+        leadId: victimLeadId,
+        answers: { monthly_budget: '$500k' },
+      },
+    });
+    expect(legacyTargetingRes.statusCode).toBe(403);
+    const victimStillUntouched = await legacyStore.findById(wsId, 'leads', victimLeadId);
+    expect(victimStillUntouched?.budget).toBe('$50k');
+  });
+
+  it('sweeps expired buckets and caps map size at maxBuckets in SlidingWindowRateLimiter', () => {
+    let now = 1_000;
+    const limiter = new SlidingWindowRateLimiter({
+      maxRequests: 2,
+      windowMs: 500,
+      maxBuckets: 3,
+      now: () => now,
+    });
+
+    expect(limiter.consume('ip-1')).toBe(true);
+    expect(limiter.consume('ip-2')).toBe(true);
+    expect(limiter.consume('ip-3')).toBe(true);
+    expect(limiter.size).toBe(3);
+
+    // Touch ip-1 so ip-2 becomes least-recently-used, then add ip-4 within window
+    now = 1_100;
+    expect(limiter.consume('ip-1')).toBe(true);
+    expect(limiter.consume('ip-4')).toBe(true);
+    expect(limiter.size).toBe(3);
+
+    // ip-1 is still capped (already has 2 requests at t=1000 and t=1100), ip-2 was evicted so starts fresh
+    expect(limiter.consume('ip-1')).toBe(false);
+    expect(limiter.consume('ip-2')).toBe(true);
+    expect(limiter.size).toBe(3);
+
+    // Advance past windowMs so existing buckets expire; consuming a single key sweeps stale buckets
+    now = 2_000;
+    expect(limiter.consume('ip-fresh')).toBe(true);
+    expect(limiter.size).toBe(1);
+  });
+
+  it('strips _id/__v/tenant fields, disables Mongoose auto-timestamps in upsertMany, and deduplicates snapshot IDs in migrateLegacyDbJson', async () => {
+    const wsId = new mongoose.Types.ObjectId().toHexString();
+    const orgId = new mongoose.Types.ObjectId().toHexString();
+    const historicalCreatedAt = '2025-02-01T12:00:00.000Z';
+
+    const bulkWriteSpy = vi
+      .spyOn(LegacyLeadModel, 'bulkWrite')
+      .mockResolvedValue({ upsertedCount: 1 } as never);
+
+    try {
+      const mongoStore = createMongoLegacyStore();
+      const res = await mongoStore.upsertMany(
+        wsId,
+        'leads',
+        [
+          {
+            id: 'L-hist-1',
+            _id: '507f1f77bcf86cd799439011',
+            __v: 4,
+            workspaceId: 'bad-ws',
+            organizationId: 'bad-org',
+            contact: 'Historical Lead',
+            createdAt: historicalCreatedAt,
+          },
+        ],
+        orgId
+      );
+      expect(res.insertedCount).toBe(1);
+      expect(bulkWriteSpy).toHaveBeenCalledTimes(1);
+
+      const [ops, bulkOpts] = bulkWriteSpy.mock.calls[0] as [
+        Array<{ updateOne: Record<string, unknown> }>,
+        Record<string, unknown>
+      ];
+      expect(ops).toHaveLength(1);
+      const op = ops[0].updateOne;
+      expect(op.timestamps).toBe(false);
+      expect(bulkOpts.timestamps).toBe(false);
+      const updateDoc = op.update as { $set: Record<string, unknown> };
+      expect(updateDoc.$set).not.toHaveProperty('_id');
+      expect(updateDoc.$set).not.toHaveProperty('__v');
+      expect(updateDoc.$set).not.toHaveProperty('workspaceId');
+      expect(updateDoc.$set).not.toHaveProperty('organizationId');
+      expect(updateDoc.$set.createdAt).toBe(historicalCreatedAt);
+    } finally {
+      bulkWriteSpy.mockRestore();
+    }
+
+    // Duplicate IDs inside a single snapshot are deduplicated cleanly before upsertMany
+    const { store, orgId: memOrgId, wsId: memWsId } = await createEmptyMigrationFixture();
+    const upsertSpy = vi.spyOn(store, 'upsertMany');
+    const dupResult = await migrateLegacyDbJson({
+      snapshot: {
+        leads: [
+          { id: 'L-dup', contact: 'First Copy' },
+          { id: 'L-dup', contact: 'Latest Copy' },
+        ],
+        circuit_breakers: {
+          a: { id: 'resend', state: 'open' },
+          b: { id: 'resend', state: 'closed' },
+        },
+      },
+      organizationId: memOrgId,
+      workspaceId: memWsId,
+      store,
+    });
+
+    expect(dupResult.migratedCounts.leads).toBe(1);
+    expect(dupResult.migratedCounts.circuit_breakers).toBe(1);
+    const leadsCall = upsertSpy.mock.calls.find((c) => c[1] === 'leads');
+    expect(leadsCall?.[2]).toHaveLength(1);
+    expect(leadsCall?.[2][0].contact).toBe('Latest Copy');
+    const savedLead = await store.findById(memWsId, 'leads', 'L-dup');
+    expect(savedLead?.contact).toBe('Latest Copy');
   });
 });
