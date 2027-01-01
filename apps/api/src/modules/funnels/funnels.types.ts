@@ -291,6 +291,7 @@ export interface FunnelsStore {
   incrementShortLinkClickPublic(code: string): Promise<StoredShortLink | null>;
 
   createCustomDomain(input: CreateCustomDomainInput): Promise<StoredCustomDomain>;
+  existsCustomDomainByHostname(hostname: string): Promise<boolean>;
   listCustomDomains(workspaceId: string): Promise<StoredCustomDomain[]>;
   findCustomDomainById(workspaceId: string, domainId: string): Promise<StoredCustomDomain | null>;
   updateCustomDomain(

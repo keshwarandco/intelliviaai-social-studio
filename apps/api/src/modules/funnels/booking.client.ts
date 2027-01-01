@@ -2,9 +2,7 @@ import {
   IntegrationError,
   type IntegrationsService,
 } from '../integrations/integrations.service.js';
-import { DomainProviderError } from './funnels.guards.js';
-
-const BOOKING_TIMEOUT_MS = 15_000;
+import { DomainProviderError, safeProviderFetch } from './funnels.guards.js';
 
 export interface CalendarBookingInput {
   workspaceId: string;
@@ -73,26 +71,31 @@ export function createCalendarBookingClient(options: {
       }
       const numericEventTypeId =
         typeof eventTypeId === 'number' ? eventTypeId : Number(eventTypeId);
-      const res = await fetchImpl('https://api.cal.com/v2/bookings', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${apiKey}`,
-          'cal-api-version': '2024-08-13',
-        },
-        body: JSON.stringify({
-          start: input.startTime,
-          eventTypeId: Number.isFinite(numericEventTypeId) ? numericEventTypeId : eventTypeId,
-          attendee: {
-            name: input.attendee.name,
-            email: input.attendee.email,
-            timeZone: input.timezone,
-            ...(input.attendee.phone ? { phoneNumber: input.attendee.phone } : {}),
+      const res = await safeProviderFetch(
+        fetchImpl,
+        'https://api.cal.com/v2/bookings',
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${apiKey}`,
+            'cal-api-version': '2024-08-13',
           },
-          ...(input.notes ? { metadata: { notes: input.notes } } : {}),
-        }),
-        signal: AbortSignal.timeout(BOOKING_TIMEOUT_MS),
-      });
+          body: JSON.stringify({
+            start: input.startTime,
+            eventTypeId: Number.isFinite(numericEventTypeId) ? numericEventTypeId : eventTypeId,
+            attendee: {
+              name: input.attendee.name,
+              email: input.attendee.email,
+              timeZone: input.timezone,
+              ...(input.attendee.phone ? { phoneNumber: input.attendee.phone } : {}),
+            },
+            ...(input.notes ? { metadata: { notes: input.notes } } : {}),
+          }),
+        },
+        'Cal.com booking',
+        'BOOKING'
+      );
       const json = (await res.json().catch(() => ({}))) as {
         data?: { uid?: string; id?: number | string; status?: string };
         error?: { message?: string };
@@ -127,7 +130,8 @@ export function createCalendarBookingClient(options: {
     }
     const endIso = input.endTime ?? new Date(startMs + 30 * 60_000).toISOString();
 
-    const res = await fetchImpl(
+    const res = await safeProviderFetch(
+      fetchImpl,
       `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,
       {
         method: 'POST',
@@ -142,8 +146,9 @@ export function createCalendarBookingClient(options: {
           end: { dateTime: endIso, timeZone: input.timezone },
           attendees: [{ email: input.attendee.email, displayName: input.attendee.name }],
         }),
-        signal: AbortSignal.timeout(BOOKING_TIMEOUT_MS),
-      }
+      },
+      'Google Calendar booking',
+      'BOOKING'
     );
     const json = (await res.json().catch(() => ({}))) as {
       id?: string;

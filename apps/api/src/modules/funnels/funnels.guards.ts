@@ -20,6 +20,35 @@ export class DomainProviderError extends Error {
 }
 
 /**
+ * Executes an outbound provider fetch with bounded timeout and converts transport/timeout
+ * rejections into structured 502/504 DomainProviderError instances.
+ */
+export async function safeProviderFetch(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  label: string,
+  codePrefix: string
+): Promise<Response> {
+  try {
+    return await fetchImpl(url, {
+      ...init,
+      signal: init.signal ?? AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new DomainProviderError(504, `${label} request timed out`, `${codePrefix}_TIMEOUT`);
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new DomainProviderError(
+      502,
+      `${label} request failed: ${detail}`,
+      `${codePrefix}_NETWORK_ERROR`
+    );
+  }
+}
+
+/**
  * Validates custom CNAME hostnames against SSRF, host-header injection,
  * IP literals, internal domains, ports/paths, and intelliviaai.com spoofing.
  */
@@ -115,12 +144,17 @@ export async function verifyTurnstileToken(params: {
   if (params.remoteIp) {
     form.set('remoteip', params.remoteIp);
   }
-  const res = await fetchImpl('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: form.toString(),
-    signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-  });
+  const res = await safeProviderFetch(
+    fetchImpl,
+    'https://challenges.cloudflare.com/turnstile/v0/siteverify',
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    },
+    'Turnstile verification',
+    'TURNSTILE'
+  );
   if (!res.ok) {
     throw new DomainProviderError(
       502,

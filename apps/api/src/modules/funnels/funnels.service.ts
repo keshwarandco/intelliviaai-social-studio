@@ -207,6 +207,14 @@ export class FunnelsService {
       }
     }
 
+    if (await this.store.existsCustomDomainByHostname(hostname)) {
+      throw new FunnelsError(
+        409,
+        `Custom domain "${hostname}" is already registered`,
+        'DOMAIN_CONFLICT'
+      );
+    }
+
     const provisioned = await this.domainProvider.provisionDomain({
       hostname,
       provider: parsed.provider,

@@ -11,6 +11,7 @@ import {
   assertSafeCustomDomainHost,
   assertSafeShortLinkUrl,
   buildTrackedRedirectUrl,
+  safeProviderFetch,
   verifyTurnstileToken,
 } from './funnels.guards.js';
 
@@ -23,8 +24,6 @@ export {
   verifyTurnstileToken,
 };
 export type { CalendarBookingClient, CalendarBookingInput, CalendarBookingResult };
-
-const PROVIDER_TIMEOUT_MS = 15_000;
 
 export interface DomainProvisionResult {
   providerDomainId: string;
@@ -150,7 +149,8 @@ export function createCompositeDomainProvider(
       const safeHost = assertSafeCustomDomainHost(hostname);
       if (provider === 'cloudflare_saas') {
         const { token, zoneId } = requireCloudflare();
-        const res = await fetchImpl(
+        const res = await safeProviderFetch(
+          fetchImpl,
           `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/custom_hostnames`,
           {
             method: 'POST',
@@ -162,8 +162,9 @@ export function createCompositeDomainProvider(
               hostname: safeHost,
               ssl: { method: 'txt', type: 'dv', settings: { min_tls_version: '1.2' } },
             }),
-            signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-          }
+          },
+          'Cloudflare custom hostname provisioning',
+          'DOMAIN_PROVIDER'
         );
         const json = (await res.json().catch(() => ({}))) as {
           success?: boolean;
@@ -183,7 +184,8 @@ export function createCompositeDomainProvider(
       }
 
       const { token, projectId, teamQuery } = requireVercel();
-      const res = await fetchImpl(
+      const res = await safeProviderFetch(
+        fetchImpl,
         `https://api.vercel.com/v10/projects/${encodeURIComponent(projectId)}/domains${teamQuery}`,
         {
           method: 'POST',
@@ -192,8 +194,9 @@ export function createCompositeDomainProvider(
             authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({ name: safeHost }),
-          signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-        }
+        },
+        'Vercel domain provisioning',
+        'DOMAIN_PROVIDER'
       );
       const json = (await res.json().catch(() => ({}))) as {
         name?: string;
@@ -218,11 +221,16 @@ export function createCompositeDomainProvider(
         const url = providerDomainId
           ? `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/custom_hostnames/${encodeURIComponent(providerDomainId)}`
           : `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/custom_hostnames?hostname=${encodeURIComponent(safeHost)}`;
-        const res = await fetchImpl(url, {
-          method: 'GET',
-          headers: { authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-        });
+        const res = await safeProviderFetch(
+          fetchImpl,
+          url,
+          {
+            method: 'GET',
+            headers: { authorization: `Bearer ${token}` },
+          },
+          'Cloudflare custom hostname verification',
+          'DOMAIN_VERIFY'
+        );
         const json = (await res.json().catch(() => ({}))) as {
           success?: boolean;
           errors?: Array<{ message?: string }>;
@@ -249,13 +257,15 @@ export function createCompositeDomainProvider(
       }
 
       const { token, projectId, teamQuery } = requireVercel();
-      const res = await fetchImpl(
+      const res = await safeProviderFetch(
+        fetchImpl,
         `https://api.vercel.com/v9/projects/${encodeURIComponent(projectId)}/domains/${encodeURIComponent(safeHost)}/verify${teamQuery}`,
         {
           method: 'POST',
           headers: { authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
-        }
+        },
+        'Vercel domain verification',
+        'DOMAIN_VERIFY'
       );
       const json = (await res.json().catch(() => ({}))) as {
         name?: string;

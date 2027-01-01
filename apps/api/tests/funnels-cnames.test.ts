@@ -1143,4 +1143,249 @@ describe('Phase 3 Block Funnels, Calendar Booking, Tracked Short Links & White-L
       })
     ).rejects.toMatchObject({ statusCode: 400 });
   });
+
+  it('wraps fetch transport and timeout errors as 502/504 across domain verify, booking, and Turnstile without unhandled 500s', async () => {
+    let mode: 'ok' | 'timeout' | 'network' = 'ok';
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (mode === 'timeout') {
+        const err = new Error('The operation timed out');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      if (mode === 'network') {
+        throw new TypeError('fetch failed: ECONNREFUSED');
+      }
+      if (url.includes('custom_hostnames')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: {
+              id: 'cf_net_1',
+              status: 'pending',
+              ssl: { status: 'pending_validation' },
+            },
+          }),
+          { status: 201 }
+        );
+      }
+      return new Response('Unexpected', { status: 404 });
+    });
+
+    const ctx = await buildFunnelsTestApp({
+      cloudflareApiToken: 'cf-tok',
+      cloudflareZoneId: 'cf-zone',
+      turnstileSecretKey: 'ts-secret',
+      calComApiKey: 'cal-key',
+      fetchImpl: fetchMock,
+    });
+    appsToClose.push(ctx.app);
+
+    const fRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/funnels',
+      headers: {
+        authorization: `Bearer ${ctx.ownerToken}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+      payload: {
+        name: 'Transport Test Funnel',
+        slug: 'transport-funnel',
+        status: 'PUBLISHED',
+        blocks: [{ id: 'b1', type: 'hero', props: {} }],
+      },
+    });
+    const funnelId = fRes.json().funnel.id as string;
+
+    const dRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/domains',
+      headers: {
+        authorization: `Bearer ${ctx.ownerToken}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+      payload: {
+        hostname: 'transport.clientbrand.com',
+        purpose: 'funnel',
+        provider: 'cloudflare_saas',
+      },
+    });
+    expect(dRes.statusCode).toBe(201);
+    const domainId = dRes.json().domain.id as string;
+
+    // 1. Timeout on verifyCustomDomain -> 504 + domain persisted as FAILED with lastError
+    mode = 'timeout';
+    const verifyTimeoutRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/v1/domains/${domainId}/verify`,
+      headers: {
+        authorization: `Bearer ${ctx.ownerToken}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+    });
+    expect(verifyTimeoutRes.statusCode).toBe(504);
+
+    const listAfterTimeout = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/domains',
+      headers: {
+        authorization: `Bearer ${ctx.ownerToken}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+    });
+    expect(listAfterTimeout.json().domains[0]).toMatchObject({
+      id: domainId,
+      status: 'FAILED',
+    });
+    expect(listAfterTimeout.json().domains[0].lastError).toMatch(/timed out/i);
+
+    // 2. Network failure on verifyCustomDomain -> 502 + domain persisted as FAILED
+    mode = 'network';
+    const verifyNetRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/v1/domains/${domainId}/verify`,
+      headers: {
+        authorization: `Bearer ${ctx.ownerToken}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+    });
+    expect(verifyNetRes.statusCode).toBe(502);
+
+    // 3. Timeout & network failure on Cal.com booking -> 504 / 502
+    mode = 'timeout';
+    const bookTimeoutRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/v1/funnels/${funnelId}/book`,
+      headers: {
+        authorization: `Bearer ${ctx.ownerToken}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+      payload: {
+        provider: 'cal_com',
+        startTime: '2027-02-01T10:00:00Z',
+        eventTypeId: 42,
+        attendee: { name: 'Ada', email: 'ada@example.com' },
+        gdprConsent: true,
+      },
+    });
+    expect(bookTimeoutRes.statusCode).toBe(504);
+
+    mode = 'network';
+    const bookNetRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/v1/funnels/${funnelId}/book`,
+      headers: {
+        authorization: `Bearer ${ctx.ownerToken}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+      payload: {
+        provider: 'cal_com',
+        startTime: '2027-02-01T10:00:00Z',
+        eventTypeId: 42,
+        attendee: { name: 'Ada', email: 'ada@example.com' },
+        gdprConsent: true,
+      },
+    });
+    expect(bookNetRes.statusCode).toBe(502);
+
+    // 4. Timeout & network failure on Turnstile verification -> 504 / 502
+    mode = 'timeout';
+    const tsTimeoutRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/public/funnels/transport-funnel/submit',
+      payload: {
+        email: 'lead@example.com',
+        gdprConsent: true,
+        turnstileToken: 'tok-1',
+      },
+    });
+    expect(tsTimeoutRes.statusCode).toBe(504);
+
+    mode = 'network';
+    const tsNetRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/public/funnels/transport-funnel/submit',
+      payload: {
+        email: 'lead@example.com',
+        gdprConsent: true,
+        turnstileToken: 'tok-1',
+      },
+    });
+    expect(tsNetRes.statusCode).toBe(502);
+  });
+
+  it('rejects duplicate custom domain hostname with 409 DOMAIN_CONFLICT before invoking upstream provider', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          result: {
+            id: 'cf_dup_1',
+            status: 'pending',
+            ssl: { status: 'pending_validation' },
+          },
+        }),
+        { status: 201 }
+      )
+    );
+
+    const ctx = await buildFunnelsTestApp({
+      cloudflareApiToken: 'cf-tok',
+      cloudflareZoneId: 'cf-zone',
+      fetchImpl: fetchMock,
+    });
+    appsToClose.push(ctx.app);
+
+    const first = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/domains',
+      headers: {
+        authorization: `Bearer ${ctx.ownerToken}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+      payload: {
+        hostname: 'unique.clientbrand.com',
+        purpose: 'funnel',
+        provider: 'cloudflare_saas',
+      },
+    });
+    expect(first.statusCode).toBe(201);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Same workspace duplicate -> 409 without calling Cloudflare again
+    const dupSame = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/domains',
+      headers: {
+        authorization: `Bearer ${ctx.ownerToken}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+      payload: {
+        hostname: 'unique.clientbrand.com',
+        purpose: 'funnel',
+        provider: 'cloudflare_saas',
+      },
+    });
+    expect(dupSame.statusCode).toBe(409);
+    expect(dupSame.json().code).toBe('DOMAIN_CONFLICT');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Cross-tenant duplicate -> 409 without calling Cloudflare again
+    const dupOther = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/domains',
+      headers: {
+        authorization: `Bearer ${ctx.orgBToken}`,
+        'x-workspace-id': ctx.workspaceBId,
+      },
+      payload: {
+        hostname: 'unique.clientbrand.com',
+        purpose: 'funnel',
+        provider: 'cloudflare_saas',
+      },
+    });
+    expect(dupOther.statusCode).toBe(409);
+    expect(dupOther.json().code).toBe('DOMAIN_CONFLICT');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

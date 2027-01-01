@@ -207,6 +207,15 @@ export class MongoFunnelsStore implements FunnelsStore {
     }
   }
 
+  async existsCustomDomainByHostname(hostname: string): Promise<boolean> {
+    const normalized = hostname.trim().toLowerCase();
+    if (!normalized) return false;
+    const found = await runWithSystemTenantBypass('custom domain uniqueness precheck', async () =>
+      CustomDomainModel.findOne({ hostname: normalized }).select({ _id: 1 }).lean()
+    );
+    return found !== null;
+  }
+
   async listCustomDomains(workspaceId: string): Promise<StoredCustomDomain[]> {
     if (!isValidObjectIdValue(workspaceId)) return [];
     const docs = await CustomDomainModel.find({ workspaceId }).sort({ createdAt: -1 }).lean();

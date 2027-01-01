@@ -186,6 +186,14 @@ export class InMemoryFunnelsStore implements FunnelsStore {
     return { ...record };
   }
 
+  async existsCustomDomainByHostname(hostname: string): Promise<boolean> {
+    const normalized = hostname.trim().toLowerCase();
+    for (const existing of this.domains.values()) {
+      if (existing.hostname === normalized) return true;
+    }
+    return false;
+  }
+
   async listCustomDomains(workspaceId: string): Promise<StoredCustomDomain[]> {
     return Array.from(this.domains.values())
       .filter((d) => d.workspaceId === workspaceId)
