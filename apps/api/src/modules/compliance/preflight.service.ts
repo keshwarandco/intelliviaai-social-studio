@@ -351,8 +351,7 @@ export function checkRecipientCompliance(input: {
     }
     if (
       profile.requiresPhysicalAddressInEmail &&
-      workspace.physicalAddress !== undefined &&
-      workspace.physicalAddress.trim().length === 0
+      (!workspace.physicalAddress || workspace.physicalAddress.trim().length === 0)
     ) {
       return {
         allowed: false,

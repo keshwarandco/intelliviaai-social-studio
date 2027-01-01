@@ -159,6 +159,24 @@ function createInMemoryDsarStore(): DsarStore & {
         .filter((rec) => rec.workspaceId === workspaceId && rec.contactId === contactId)
         .map((rec) => ({ ...rec }));
     },
+
+    async anonymizePrivacyRequestsByContact(workspaceId, contactId, anonymizedEmail) {
+      let count = 0;
+      for (let i = 0; i < privacyRequests.length; i += 1) {
+        const rec = privacyRequests[i];
+        if (rec.workspaceId !== workspaceId || rec.contactId !== contactId) continue;
+        const updated: StoredPrivacyRequest = {
+          ...rec,
+          subjectEmail: anonymizedEmail,
+          requestedBy: 'data_subject',
+          updatedAt: new Date(),
+        };
+        delete updated.subjectPhone;
+        privacyRequests[i] = updated;
+        count += 1;
+      }
+      return count;
+    },
   };
 }
 
@@ -269,7 +287,7 @@ describe('Global + India CompliancePreflight gate', () => {
     expect(caslExpired.code).toBe('CASL_IMPLIED_EXPIRED');
 
     const caslValidImplied = checkRecipientCompliance({
-      workspace: { ...baseWs, country: 'CA' },
+      workspace: { ...baseWs, country: 'CA', physicalAddress: '100 King St W, Toronto, ON' },
       contact: {
         country: 'CA',
         timezone: 'America/Toronto',
@@ -412,6 +430,32 @@ describe('Global + India CompliancePreflight gate', () => {
     });
     expect(emptyAddress.allowed).toBe(false);
     expect(emptyAddress.code).toBe('MISSING_PHYSICAL_ADDRESS');
+
+    const undefinedUsAddress = checkRecipientCompliance({
+      workspace: { country: 'US', emailDkimVerified: true },
+      contact: { country: 'US', timezone: 'America/New_York', emailOptIn: true },
+      channel: 'email',
+      nowUtc: new Date('2027-01-01T16:00:00Z'),
+    });
+    expect(undefinedUsAddress.allowed).toBe(false);
+    expect(undefinedUsAddress.code).toBe('MISSING_PHYSICAL_ADDRESS');
+
+    const undefinedCaAddress = checkRecipientCompliance({
+      workspace: { country: 'CA', emailDkimVerified: true },
+      contact: { country: 'CA', timezone: 'America/Toronto', emailOptIn: true },
+      channel: 'email',
+      nowUtc: new Date('2027-01-01T16:00:00Z'),
+    });
+    expect(undefinedCaAddress.allowed).toBe(false);
+    expect(undefinedCaAddress.code).toBe('MISSING_PHYSICAL_ADDRESS');
+
+    const validUsAddress = checkRecipientCompliance({
+      workspace: { country: 'US', emailDkimVerified: true, physicalAddress: '123 Main St, NY' },
+      contact: { country: 'US', timezone: 'America/New_York', emailOptIn: true },
+      channel: 'email',
+      nowUtc: new Date('2027-01-01T16:00:00Z'),
+    });
+    expect(validUsAddress.allowed).toBe(true);
   });
 
   it('computes exact next allowed UTC across US spring-forward and GB fall-back DST transitions', () => {
@@ -501,7 +545,13 @@ describe('Global + India CompliancePreflight gate', () => {
 
     for (const c of cases) {
       const allowed = checkRecipientCompliance({
-        workspace: { country: c.country, dltEntityId: '1701123456', a2p10dlcApproved: true, emailDkimVerified: true },
+        workspace: {
+          country: c.country,
+          dltEntityId: '1701123456',
+          a2p10dlcApproved: true,
+          emailDkimVerified: true,
+          physicalAddress: '123 Main St, Suite 100',
+        },
         contact: { country: c.country, timezone: c.timezone, emailOptIn: true },
         channel: 'email',
         nowUtc: new Date(c.allowedUtc),
@@ -509,7 +559,13 @@ describe('Global + India CompliancePreflight gate', () => {
       expect(allowed.allowed, `${c.country} should allow ${c.allowedUtc}`).toBe(true);
 
       const blocked = checkRecipientCompliance({
-        workspace: { country: c.country, dltEntityId: '1701123456', a2p10dlcApproved: true, emailDkimVerified: true },
+        workspace: {
+          country: c.country,
+          dltEntityId: '1701123456',
+          a2p10dlcApproved: true,
+          emailDkimVerified: true,
+          physicalAddress: '123 Main St, Suite 100',
+        },
         contact: { country: c.country, timezone: c.timezone, emailOptIn: true },
         channel: 'email',
         nowUtc: new Date(c.blockedUtc),
@@ -992,5 +1048,183 @@ describe('Compliance HTTP routes: import, consent, DSAR export & erasure', () =>
     const requestedAtMs = new Date(usExport.json().request.requestedAt).getTime();
     const dueAtMs = new Date(usExport.json().request.dueAt).getTime();
     expect(Math.round((dueAtMs - requestedAtMs) / 86_400_000)).toBe(45);
+  });
+
+  it('merges phone-only suppressed contact on later email+phone import without bypassing SMS suppression', async () => {
+    const { app, dsarStore, wsAId, adminAToken } = await buildComplianceTestApp();
+
+    // 1. Phone-only contact with SMS suppression
+    const phoneImport = await app.inject({
+      method: 'POST',
+      url: '/api/v1/contacts/import',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contacts: [
+          {
+            phone: '+14165550199',
+            country: 'CA',
+            timezone: 'America/Toronto',
+            suppressedChannels: ['sms'],
+          },
+        ],
+      },
+    });
+    expect(phoneImport.statusCode).toBe(200);
+    expect(phoneImport.json().imported).toBe(1);
+    const phoneContactId = phoneImport.json().contacts[0].id as string;
+
+    // 2. Later import with email + same phone + smsOptIn: true merges onto existing phone-only record
+    const mergeImport = await app.inject({
+      method: 'POST',
+      url: '/api/v1/contacts/import',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contacts: [
+          {
+            email: 'User@Example.com',
+            phone: '+14165550199',
+            smsOptIn: true,
+            emailOptIn: true,
+          },
+        ],
+      },
+    });
+    expect(mergeImport.statusCode).toBe(200);
+    expect(mergeImport.json().imported).toBe(0);
+    expect(mergeImport.json().updated).toBe(1);
+    expect(dsarStore.contacts.size).toBe(1);
+    const merged = mergeImport.json().contacts[0];
+    expect(merged.id).toBe(phoneContactId);
+    expect(merged.email).toBe('user@example.com');
+    expect(merged.smsOptIn).toBe(false);
+    expect(merged.emailOptIn).toBe(true);
+    expect(merged.suppressedChannels).toEqual(['sms']);
+
+    // 3. Import with different email + same suppressed phone skips safely without duplicating or overwriting
+    const conflictingPhoneImport = await app.inject({
+      method: 'POST',
+      url: '/api/v1/contacts/import',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contacts: [
+          {
+            email: 'other@example.com',
+            phone: '+14165550199',
+            smsOptIn: true,
+          },
+        ],
+      },
+    });
+    expect(conflictingPhoneImport.statusCode).toBe(200);
+    expect(conflictingPhoneImport.json().imported).toBe(0);
+    expect(conflictingPhoneImport.json().updated).toBe(0);
+    expect(conflictingPhoneImport.json().skipped).toBe(1);
+    expect(dsarStore.contacts.size).toBe(1);
+    const untouched = await dsarStore.findContactById(wsAId, phoneContactId);
+    expect(untouched?.email).toBe('user@example.com');
+    expect(untouched?.smsOptIn).toBe(false);
+    expect(untouched?.suppressedChannels).toEqual(['sms']);
+
+    // 4. Separate email-only contact trying to claim an already-existing suppressed phone is skipped consistently
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/contacts/import',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contacts: [{ email: 'second@example.com', country: 'CA', timezone: 'America/Toronto' }],
+      },
+    });
+    expect(dsarStore.contacts.size).toBe(2);
+
+    const conflictingEmailAndPhoneImport = await app.inject({
+      method: 'POST',
+      url: '/api/v1/contacts/import',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contacts: [
+          {
+            email: 'second@example.com',
+            phone: '+14165550199',
+            smsOptIn: true,
+          },
+        ],
+      },
+    });
+    expect(conflictingEmailAndPhoneImport.statusCode).toBe(200);
+    expect(conflictingEmailAndPhoneImport.json().imported).toBe(0);
+    expect(conflictingEmailAndPhoneImport.json().updated).toBe(0);
+    expect(conflictingEmailAndPhoneImport.json().skipped).toBe(1);
+    const secondContact = await dsarStore.findContactByEmail(wsAId, 'second@example.com');
+    expect(secondContact?.phone).toBeUndefined();
+    expect(secondContact?.smsOptIn).toBe(false);
+  });
+
+  it('redacts raw email/phone PII from both prior and new PrivacyRequest rows on DSAR erasure', async () => {
+    const { app, dsarStore, wsAId, adminAToken } = await buildComplianceTestApp();
+
+    const importRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/contacts/import',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contacts: [
+          {
+            email: 'priya@example.ca',
+            phone: '+14165550199',
+            firstName: 'Priya',
+            country: 'CA',
+            timezone: 'America/Toronto',
+            emailOptIn: true,
+          },
+        ],
+      },
+    });
+    const contactId = importRes.json().contacts[0].id as string;
+
+    const exportRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/compliance/dsar/export',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: { email: 'priya@example.ca', requestedBy: 'priya@example.ca' },
+    });
+    expect(exportRes.statusCode).toBe(200);
+    const priorExportReq = exportRes.json().request;
+    expect(priorExportReq.processedByUserId).toBeDefined();
+
+    const eraseRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/compliance/dsar/erase',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: { email: 'priya@example.ca', requestedBy: 'priya@example.ca' },
+    });
+    expect(eraseRes.statusCode).toBe(200);
+
+    const anonymizedEmail = `erased-${contactId}@redacted.invalid`;
+    const requests = await dsarStore.listPrivacyRequestsByContact(wsAId, contactId);
+    expect(requests).toHaveLength(2);
+
+    const exportRow = requests.find((r) => r.requestType === 'export');
+    const eraseRow = requests.find((r) => r.requestType === 'anonymize');
+    expect(exportRow).toBeDefined();
+    expect(eraseRow).toBeDefined();
+
+    for (const row of requests) {
+      expect(row.subjectEmail).toBe(anonymizedEmail);
+      expect(row.subjectPhone).toBeUndefined();
+      expect(row.requestedBy).toBe('data_subject');
+      expect(JSON.stringify(row)).not.toContain('priya@example.ca');
+      expect(JSON.stringify(row)).not.toContain('+14165550199');
+    }
+
+    expect(exportRow?.status).toBe('completed');
+    expect(exportRow?.consentModel).toBe('CASL');
+    expect(exportRow?.requestedAt).toEqual(new Date(priorExportReq.requestedAt));
+    expect(exportRow?.dueAt).toEqual(new Date(priorExportReq.dueAt));
+    expect(exportRow?.completedAt).toEqual(new Date(priorExportReq.completedAt));
+    expect(exportRow?.processedByUserId).toBe(priorExportReq.processedByUserId);
+
+    expect(eraseRow?.status).toBe('completed');
+    expect(eraseRow?.consentModel).toBe('CASL');
+    expect(eraseRow?.processedByUserId).toBe(priorExportReq.processedByUserId);
   });
 });

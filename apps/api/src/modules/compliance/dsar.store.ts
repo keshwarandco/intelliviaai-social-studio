@@ -97,7 +97,8 @@ export type CreatePrivacyRequestData = Omit<StoredPrivacyRequest, 'id' | 'create
 
 /**
  * Persistence contract for contacts, consent records, and append-only DSAR audit requests.
- * Note: PrivacyRequest has no update/delete methods to enforce immutable audit history.
+ * Note: PrivacyRequest has no general update/delete methods to enforce immutable audit history,
+ * exposing only targeted PII redaction during DSAR erasure.
  */
 export interface DsarStore {
   findContactById(workspaceId: string, contactId: string): Promise<StoredContact | null>;
@@ -121,6 +122,11 @@ export interface DsarStore {
     workspaceId: string,
     contactId: string
   ): Promise<StoredPrivacyRequest[]>;
+  anonymizePrivacyRequestsByContact(
+    workspaceId: string,
+    contactId: string,
+    anonymizedEmail: string
+  ): Promise<number>;
 }
 
 type WithId<T> = T & { _id: { toHexString(): string } };
@@ -300,6 +306,23 @@ export function createMongoDsarStore(): DsarStore {
         .sort({ createdAt: 1 })
         .lean();
       return docs.map((doc) => mapPrivacyRequest(doc));
+    },
+
+    async anonymizePrivacyRequestsByContact(workspaceId, contactId, anonymizedEmail) {
+      if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(contactId)) return 0;
+      const res = await PrivacyRequestModel.updateMany(
+        { workspaceId, contactId },
+        {
+          $set: {
+            subjectEmail: anonymizedEmail,
+            requestedBy: 'data_subject',
+          },
+          $unset: {
+            subjectPhone: 1,
+          },
+        }
+      );
+      return res.modifiedCount;
     },
   };
 }

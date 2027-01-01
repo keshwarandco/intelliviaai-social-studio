@@ -77,6 +77,41 @@ function applyOptInOverrides(
   }
 }
 
+const EMAIL_LIKE_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE_LIKE_REGEX = /^\+?\d[\d\s\-().]{5,}$/;
+
+function sanitizeErasureRequestedBy(
+  requestedBy: string | undefined,
+  contact: StoredContact,
+  queryEmail?: string
+): string {
+  if (!requestedBy) {
+    return 'data_subject';
+  }
+  const trimmed = requestedBy.trim();
+  if (trimmed.length === 0) {
+    return 'data_subject';
+  }
+  const lower = trimmed.toLowerCase();
+  const fullName =
+    contact.firstName && contact.lastName
+      ? `${contact.firstName} ${contact.lastName}`.toLowerCase()
+      : undefined;
+  if (
+    lower === contact.email?.toLowerCase() ||
+    lower === queryEmail?.toLowerCase() ||
+    trimmed === contact.phone ||
+    lower === contact.firstName?.toLowerCase() ||
+    lower === contact.lastName?.toLowerCase() ||
+    (fullName !== undefined && lower === fullName) ||
+    EMAIL_LIKE_REGEX.test(trimmed) ||
+    PHONE_LIKE_REGEX.test(trimmed)
+  ) {
+    return 'data_subject';
+  }
+  return trimmed;
+}
+
 async function defaultGetWorkspaceCountry(workspaceId: string): Promise<TargetCountry | null> {
   if (!isValidObjectIdValue(workspaceId)) return null;
   const ws = await WorkspaceModel.findById(workspaceId).lean();
@@ -115,11 +150,32 @@ export class DsarService {
     const contacts: StoredContact[] = [];
 
     for (const item of parsed.contacts) {
-      const existing = item.email
-        ? await this.store.findContactByEmail(workspaceId, item.email)
-        : item.phone
-          ? await this.store.findContactByPhone(workspaceId, item.phone)
-          : null;
+      const normalizedEmail = item.email?.toLowerCase().trim();
+      const normalizedPhone = item.phone?.trim();
+      const emailMatch = normalizedEmail
+        ? await this.store.findContactByEmail(workspaceId, normalizedEmail)
+        : null;
+      const phoneMatch = normalizedPhone
+        ? await this.store.findContactByPhone(workspaceId, normalizedPhone)
+        : null;
+
+      if (emailMatch && phoneMatch && emailMatch.id !== phoneMatch.id) {
+        skipped += 1;
+        continue;
+      }
+
+      if (
+        !emailMatch &&
+        phoneMatch &&
+        normalizedEmail !== undefined &&
+        phoneMatch.email &&
+        phoneMatch.email !== normalizedEmail
+      ) {
+        skipped += 1;
+        continue;
+      }
+
+      const existing = emailMatch ?? phoneMatch;
 
       if (existing) {
         if (existing.isErased) {
@@ -137,7 +193,8 @@ export class DsarService {
           consentModel: getRegulationProfile(country).consentModel,
           suppressedChannels: mergedSuppressed,
           tags: item.tags ? unionUnique(existing.tags, item.tags) : existing.tags,
-          ...(item.phone !== undefined ? { phone: item.phone } : {}),
+          ...(normalizedEmail !== undefined && !existing.email ? { email: normalizedEmail } : {}),
+          ...(normalizedPhone !== undefined ? { phone: normalizedPhone } : {}),
           ...(item.firstName !== undefined ? { firstName: item.firstName } : {}),
           ...(item.lastName !== undefined ? { lastName: item.lastName } : {}),
           ...(item.timezone !== undefined ? { timezone: item.timezone } : {}),
@@ -162,8 +219,8 @@ export class DsarService {
       const suppressedSet = new Set<DirectChannel>(initialSuppressed);
       const created = await this.store.createContact({
         workspaceId,
-        email: item.email,
-        phone: item.phone,
+        email: normalizedEmail,
+        phone: normalizedPhone,
         firstName: item.firstName,
         lastName: item.lastName,
         country,
@@ -378,6 +435,7 @@ export class DsarService {
     }
 
     await this.store.anonymizeConsentRecordsByContact(workspaceId, contact.id, anonymizedEmail);
+    await this.store.anonymizePrivacyRequestsByContact(workspaceId, contact.id, anonymizedEmail);
 
     const request = await this.store.createPrivacyRequest({
       workspaceId,
@@ -389,7 +447,7 @@ export class DsarService {
       requestedAt: now,
       dueAt: getDsarDueDate(consentModel, now),
       completedAt: now,
-      requestedBy: parsed.requestedBy ?? 'data_subject',
+      requestedBy: sanitizeErasureRequestedBy(parsed.requestedBy, contact, parsed.email),
       processedByUserId: actorUserId,
       notes: parsed.notes,
     });
