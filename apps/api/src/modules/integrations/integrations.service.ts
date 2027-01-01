@@ -14,6 +14,7 @@ import {
 } from '../../models/workspace-integration.model.js';
 import { isValidObjectIdValue } from '../../plugins/tenant-plugin.js';
 import {
+  DEFAULT_VAULT_KEY_VERSION,
   decryptSecrets,
   encryptSecrets,
   evaluateIntegrationHealth,
@@ -272,6 +273,14 @@ type MappableIntegrationDoc = Omit<WorkspaceIntegrationDoc, 'metadata'> & {
   metadata?: Map<string, string> | Record<string, string>;
 };
 
+export function buildIntegrationVaultAad(
+  keyVersion: number,
+  workspaceId: string,
+  provider: IntegrationProvider
+): string {
+  return `${keyVersion}:${workspaceId}:${provider}`;
+}
+
 function mapDocMetadata(
   raw: Map<string, string> | Record<string, string> | undefined
 ): Record<string, string> | undefined {
@@ -477,7 +486,10 @@ function defaultDeterministicProbe(ctx: ProviderProbeContext): Promise<ProviderP
   if (Object.keys(ctx.secrets).length === 0) {
     return Promise.resolve({ ok: false, error: 'Integration credentials are not configured' });
   }
-  return Promise.resolve({ ok: true });
+  return Promise.resolve({
+    ok: false,
+    error: `Live health probe is not configured for provider ${ctx.provider}`,
+  });
 }
 
 function clonePlatformSecrets(
@@ -537,7 +549,12 @@ export class IntegrationsService {
 
     const encryptedSecrets =
       hasTenantSecrets && parsed.secrets
-        ? encryptSecrets(parsed.secrets, this.vaultMasterKey)
+        ? encryptSecrets(
+            parsed.secrets,
+            this.vaultMasterKey,
+            buildIntegrationVaultAad(DEFAULT_VAULT_KEY_VERSION, workspaceId, parsed.provider),
+            DEFAULT_VAULT_KEY_VERSION
+          )
         : undefined;
 
     const hasPlatformFallback =
@@ -592,7 +609,12 @@ export class IntegrationsService {
       if (selected.encryptedSecrets) {
         let secrets: Record<string, string>;
         try {
-          secrets = decryptSecrets(selected.encryptedSecrets, this.vaultMasterKey);
+          const aad = buildIntegrationVaultAad(
+            selected.encryptedSecrets.keyVersion,
+            selected.workspaceId,
+            selected.provider
+          );
+          secrets = decryptSecrets(selected.encryptedSecrets, this.vaultMasterKey, aad);
         } catch {
           throw new IntegrationError(500, 'Failed to decrypt integration credentials');
         }
@@ -689,7 +711,12 @@ export class IntegrationsService {
     let secrets: Record<string, string> | null = null;
     if (record.encryptedSecrets) {
       try {
-        secrets = decryptSecrets(record.encryptedSecrets, this.vaultMasterKey);
+        const aad = buildIntegrationVaultAad(
+          record.encryptedSecrets.keyVersion,
+          record.workspaceId,
+          record.provider
+        );
+        secrets = decryptSecrets(record.encryptedSecrets, this.vaultMasterKey, aad);
       } catch {
         return persistAndReturn(
           evaluateIntegrationHealth({

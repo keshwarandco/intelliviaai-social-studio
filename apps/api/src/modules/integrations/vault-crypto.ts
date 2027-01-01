@@ -51,6 +51,19 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+function toAadBuffer(aad?: string | Buffer): Buffer | undefined {
+  if (aad === undefined) {
+    return undefined;
+  }
+  if (Buffer.isBuffer(aad)) {
+    return aad.length > 0 ? aad : undefined;
+  }
+  if (typeof aad === 'string') {
+    return aad.length > 0 ? Buffer.from(aad, 'utf8') : undefined;
+  }
+  throw new Error('Vault AAD must be a string or Buffer');
+}
+
 export function parseVaultMasterKey(hexMasterKey: string): Buffer {
   if (typeof hexMasterKey !== 'string' || !MASTER_KEY_HEX_REGEX.test(hexMasterKey)) {
     throw new Error('VAULT_MASTER_KEY must be a 64-character hex string (32 bytes)');
@@ -77,11 +90,13 @@ function normalizeSecretsPayload(payload: unknown): Record<string, string> {
 }
 
 /**
- * Encrypts a flat string-map of provider secrets using AES-256-GCM with a random 12-byte IV.
+ * Encrypts a flat string-map of provider secrets using AES-256-GCM with a random 12-byte IV
+ * and optional Additional Authenticated Data (AAD) to prevent ciphertext transplantation.
  */
 export function encryptSecrets(
   payload: Record<string, string>,
   hexMasterKey: string,
+  aad?: string | Buffer,
   keyVersion: number = DEFAULT_VAULT_KEY_VERSION
 ): EncryptedBlob {
   const key = parseVaultMasterKey(hexMasterKey);
@@ -90,10 +105,14 @@ export function encryptSecrets(
   }
 
   const normalized = normalizeSecretsPayload(payload);
+  const aadBuffer = toAadBuffer(aad);
   const iv = randomBytes(VAULT_IV_LENGTH_BYTES);
   const cipher = createCipheriv(VAULT_ALGORITHM, key, iv, {
     authTagLength: VAULT_AUTH_TAG_LENGTH_BYTES,
   });
+  if (aadBuffer) {
+    cipher.setAAD(aadBuffer);
+  }
 
   const plaintext = Buffer.from(JSON.stringify(normalized), 'utf8');
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -108,9 +127,13 @@ export function encryptSecrets(
 }
 
 /**
- * Decrypts an AES-256-GCM EncryptedBlob and strictly verifies its authentication tag.
+ * Decrypts an AES-256-GCM EncryptedBlob and strictly verifies its authentication tag and optional AAD.
  */
-export function decryptSecrets(blob: EncryptedBlob, hexMasterKey: string): Record<string, string> {
+export function decryptSecrets(
+  blob: EncryptedBlob,
+  hexMasterKey: string,
+  aad?: string | Buffer
+): Record<string, string> {
   const key = parseVaultMasterKey(hexMasterKey);
 
   if (!isPlainObject(blob)) {
@@ -137,9 +160,13 @@ export function decryptSecrets(blob: EncryptedBlob, hexMasterKey: string): Recor
     throw new Error(`EncryptedBlob authTag must be a ${VAULT_AUTH_TAG_LENGTH_BYTES}-byte hex string`);
   }
 
+  const aadBuffer = toAadBuffer(aad);
   const decipher = createDecipheriv(VAULT_ALGORITHM, key, Buffer.from(blob.iv, 'hex'), {
     authTagLength: VAULT_AUTH_TAG_LENGTH_BYTES,
   });
+  if (aadBuffer) {
+    decipher.setAAD(aadBuffer);
+  }
   decipher.setAuthTag(Buffer.from(blob.authTag, 'hex'));
 
   const decrypted = Buffer.concat([
@@ -152,14 +179,17 @@ export function decryptSecrets(blob: EncryptedBlob, hexMasterKey: string): Recor
 }
 
 /**
- * Redacts known secret values (length >= 4) from error messages before persistence or HTTP responses.
+ * Redacts deduplicated known secret values (length >= 4) sorted longest-first so shorter
+ * embedded substrings never leak trailing characters of longer tokens.
  */
 export function redactSecretValues(message: string, secrets: Record<string, string>): string {
+  const uniqueSecrets = Array.from(
+    new Set(Object.values(secrets).filter((value) => typeof value === 'string' && value.length >= 4))
+  ).sort((a, b) => b.length - a.length);
+
   let sanitized = message;
-  for (const value of Object.values(secrets)) {
-    if (value.length >= 4) {
-      sanitized = sanitized.split(value).join('[REDACTED]');
-    }
+  for (const value of uniqueSecrets) {
+    sanitized = sanitized.split(value).join('[REDACTED]');
   }
   return sanitized;
 }

@@ -51,6 +51,11 @@ export const INTEGRATION_PROVIDERS = [
   'google_search_console',
   'wordpress',
   'webflow',
+  // AI Providers (BYOK)
+  'openai',
+  'anthropic',
+  'google_gemini',
+  'runway',
 ] as const;
 export type IntegrationProvider = (typeof INTEGRATION_PROVIDERS)[number];
 

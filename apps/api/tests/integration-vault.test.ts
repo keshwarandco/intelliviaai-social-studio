@@ -6,6 +6,7 @@ import {
   encryptSecrets,
   decryptSecrets,
   evaluateIntegrationHealth,
+  redactSecretValues,
 } from '../src/modules/integrations/vault-crypto.js';
 import {
   AUTH_MODES,
@@ -143,6 +144,15 @@ describe('AES-256-GCM integration vault & real health evaluation', () => {
     expect(() => decryptSecrets(tampered, MASTER_KEY)).toThrow();
   });
 
+  it('binds optional AAD and rejects wrong or missing AAD on decrypt', () => {
+    const blob = encryptSecrets({ apiKey: 'sk-aad-secret' }, MASTER_KEY, '1:ws-a:openai');
+    expect(decryptSecrets(blob, MASTER_KEY, '1:ws-a:openai')).toEqual({ apiKey: 'sk-aad-secret' });
+    expect(() => decryptSecrets(blob, MASTER_KEY, '1:ws-b:openai')).toThrow();
+    expect(() => decryptSecrets(blob, MASTER_KEY, '1:ws-a:anthropic')).toThrow();
+    expect(() => decryptSecrets(blob, MASTER_KEY, '2:ws-a:openai')).toThrow();
+    expect(() => decryptSecrets(blob, MASTER_KEY)).toThrow();
+  });
+
   it('uses unique random IVs and detects ciphertext, IV, and wrong-key tampering', () => {
     const a = encryptSecrets({ apiKey: 'rk_live_abc' }, MASTER_KEY);
     const b = encryptSecrets({ apiKey: 'rk_live_abc' }, MASTER_KEY);
@@ -167,6 +177,21 @@ describe('AES-256-GCM integration vault & real health evaluation', () => {
     expect(() =>
       encryptSecrets(JSON.parse('{"__proto__":"bad"}'), MASTER_KEY)
     ).toThrow();
+  });
+
+  it('redacts overlapping secrets longest-first without leaking suffixes', () => {
+    const redacted = redactSecretValues(
+      'Failed token EAAB-full-secret-suffix-999 and prefix EAAB and dup EAAB',
+      {
+        shortPrefix: 'EAAB',
+        dupPrefix: 'EAAB',
+        fullToken: 'EAAB-full-secret-suffix-999',
+        tiny: 'ab',
+      }
+    );
+    expect(redacted).toBe('Failed token [REDACTED] and prefix [REDACTED] and dup [REDACTED]');
+    expect(redacted).not.toContain('EAAB');
+    expect(redacted).not.toContain('-full-secret-suffix-999');
   });
 
   it('deterministically flags expired tokens without Math.random()', () => {
@@ -252,7 +277,7 @@ describe('WorkspaceIntegration schema, providers, and X analytics gating', () =>
     expect(JSON.stringify(json)).not.toContain('EAAB-hidden');
   });
 
-  it('includes all required providers, keeps web_push distinct from expo_push, and supports all 4 authModes', () => {
+  it('includes all required marketing + AI BYOK providers, excludes expo_push, and supports all 4 authModes', () => {
     expect(AUTH_MODES).toEqual([
       'platform_managed',
       'oauth_managed',
@@ -289,6 +314,10 @@ describe('WorkspaceIntegration schema, providers, and X analytics gating', () =>
       'google_search_console',
       'wordpress',
       'webflow',
+      'openai',
+      'anthropic',
+      'google_gemini',
+      'runway',
     ];
     for (const provider of expectedProviders) {
       expect(INTEGRATION_PROVIDERS).toContain(provider);
@@ -339,7 +368,7 @@ describe('dual-mode auth resolver & deterministic health checks', () => {
   const wsA = new mongoose.Types.ObjectId().toHexString();
   const wsB = new mongoose.Types.ObjectId().toHexString();
 
-  it('resolves platform fallback, BYOK overrides, and isolates tenants', async () => {
+  it('resolves platform fallback, BYOK overrides (including AI providers), and isolates tenants', async () => {
     const store = createInMemoryIntegrationStore();
     const platformDefaults: Record<string, Record<string, string>> = {
       resend_email: { apiKey: 'platform-resend-key' },
@@ -408,6 +437,25 @@ describe('dual-mode auth resolver & deterministic health checks', () => {
       secrets: { apiKey: 'platform-resend-key' },
     });
 
+    // AI BYOK provider round-trip (openai)
+    const openaiRec = await service.createIntegration(wsA, {
+      provider: 'openai',
+      authMode: 'byo_app_credentials',
+      accountName: 'Alpha OpenAI Key',
+      secrets: { apiKey: 'sk-proj-alpha-openai-999' },
+    });
+    expect(openaiRec.provider).toBe('openai');
+    expect(openaiRec.isByok).toBe(true);
+    expect(JSON.stringify(openaiRec)).not.toContain('sk-proj-alpha-openai-999');
+    expect(await service.resolveProviderCredentials(wsA, 'openai')).toEqual({
+      mode: 'byo_app_credentials',
+      isByok: true,
+      secrets: { apiKey: 'sk-proj-alpha-openai-999' },
+    });
+    await expect(service.resolveProviderCredentials(wsB, 'openai')).rejects.toMatchObject({
+      statusCode: 404,
+    });
+
     // Workspace A adds BYO WhatsApp System User Token -> isByok: true
     await service.createIntegration(wsA, {
       provider: 'meta_whatsapp_cloud',
@@ -438,6 +486,60 @@ describe('dual-mode auth resolver & deterministic health checks', () => {
     });
   });
 
+  it('rejects transplanted ciphertexts across workspaceId, provider, or tampered keyVersion via AAD', async () => {
+    const store = createInMemoryIntegrationStore();
+    const service = new IntegrationsService({
+      store,
+      vaultMasterKey: MASTER_KEY,
+    });
+
+    const created = await service.createIntegration(wsA, {
+      provider: 'meta',
+      authMode: 'byo_app_credentials',
+      accountExternalId: 'page-aad',
+      secrets: { accessToken: 'EAAB-bound-secret' },
+    });
+
+    const originalRecord = store.records.get(created.id);
+    expect(originalRecord?.encryptedSecrets).toBeDefined();
+    const blob = originalRecord!.encryptedSecrets!;
+
+    // Transplanted to another workspace
+    const crossWsId = new mongoose.Types.ObjectId().toHexString();
+    store.records.set(crossWsId, {
+      ...originalRecord!,
+      id: crossWsId,
+      workspaceId: wsB,
+      encryptedSecrets: { ...blob },
+    });
+    await expect(service.resolveProviderCredentials(wsB, 'meta')).rejects.toMatchObject({
+      statusCode: 500,
+    });
+    const crossWsHealth = await service.checkIntegrationHealth(wsB, crossWsId);
+    expect(crossWsHealth.healthStatus).toBe('UNHEALTHY');
+    expect(crossWsHealth.healthy).toBe(false);
+    expect(crossWsHealth.lastError).toMatch(/decrypt/i);
+
+    // Transplanted to another provider inside the same workspace
+    const crossProviderId = new mongoose.Types.ObjectId().toHexString();
+    store.records.set(crossProviderId, {
+      ...originalRecord!,
+      id: crossProviderId,
+      workspaceId: wsA,
+      provider: 'linkedin',
+      encryptedSecrets: { ...blob },
+    });
+    await expect(service.resolveProviderCredentials(wsA, 'linkedin')).rejects.toMatchObject({
+      statusCode: 500,
+    });
+
+    // Tampered keyVersion on original record
+    originalRecord!.encryptedSecrets = { ...blob, keyVersion: blob.keyVersion + 1 };
+    await expect(service.resolveProviderCredentials(wsA, 'meta')).rejects.toMatchObject({
+      statusCode: 500,
+    });
+  });
+
   it('does not fall back to platform credentials when workspace explicitly disconnected the provider', async () => {
     const store = createInMemoryIntegrationStore();
     const service = new IntegrationsService({
@@ -458,7 +560,7 @@ describe('dual-mode auth resolver & deterministic health checks', () => {
     });
   });
 
-  it('runs injected probeFn when valid, skips probe when token expired, redacts errors, and handles wrong key', async () => {
+  it('fails closed without probeFn, handles refreshExpiresAt, redacts overlapping probe errors, and verifies key errors', async () => {
     const store = createInMemoryIntegrationStore();
     const service = new IntegrationsService({
       store,
@@ -469,10 +571,24 @@ describe('dual-mode auth resolver & deterministic health checks', () => {
       provider: 'meta',
       authMode: 'byo_app_credentials',
       accountExternalId: 'page-1',
-      secrets: { accessToken: 'EAAB-live-token-999' },
+      secrets: {
+        shortPrefix: 'EAAB',
+        accessToken: 'EAAB-live-token-999',
+      },
       tokenExpiresAt: new Date(Date.now() + 3600_000),
     });
 
+    // Calling checkIntegrationHealth without probeFn MUST fail closed (never HEALTHY)
+    const noProbeResult = await checkIntegrationHealth(wsA, valid.id, undefined, {
+      store,
+      vaultMasterKey: MASTER_KEY,
+    });
+    expect(noProbeResult.healthStatus).not.toBe('HEALTHY');
+    expect(noProbeResult.healthStatus).toBe('UNHEALTHY');
+    expect(noProbeResult.healthy).toBe(false);
+    expect(noProbeResult.lastError).toMatch(/probe is not configured/i);
+
+    // Explicit mock probeFn returning ok -> HEALTHY
     const okProbe = vi.fn(async (ctx: { secrets: Record<string, string> }) => ({
       ok: ctx.secrets.accessToken === 'EAAB-live-token-999',
     }));
@@ -484,17 +600,30 @@ describe('dual-mode auth resolver & deterministic health checks', () => {
     expect(okResult.healthStatus).toBe('HEALTHY');
     expect(okResult.healthy).toBe(true);
 
-    // Probe leaks secret in error -> redacted before persisting/returning
-    const leakingProbe = vi.fn(async () => {
+    // Probe returns { ok: false, error } leaking overlapping secrets -> zero suffix leak
+    const returningLeakProbe = vi.fn(async () => ({
+      ok: false,
+      error: 'Upstream rejected EAAB-live-token-999 (prefix EAAB)',
+    }));
+    const returnedFail = await service.checkIntegrationHealth(wsA, valid.id, returningLeakProbe);
+    expect(returnedFail.healthStatus).toBe('UNHEALTHY');
+    expect(returnedFail.healthy).toBe(false);
+    expect(returnedFail.lastError).toBe('Upstream rejected [REDACTED] (prefix [REDACTED])');
+    expect(returnedFail.lastError).not.toContain('EAAB');
+    expect(returnedFail.lastError).not.toContain('-live-token-999');
+
+    // Probe throws error leaking secret -> redacted before persisting/returning
+    const throwingLeakProbe = vi.fn(async () => {
       throw new Error('Upstream rejected token EAAB-live-token-999');
     });
-    const failedResult = await service.checkIntegrationHealth(wsA, valid.id, leakingProbe);
+    const failedResult = await service.checkIntegrationHealth(wsA, valid.id, throwingLeakProbe);
     expect(failedResult.healthStatus).toBe('UNHEALTHY');
     expect(failedResult.healthy).toBe(false);
     expect(failedResult.lastError).not.toContain('EAAB-live-token-999');
+    expect(failedResult.lastError).not.toContain('-live-token-999');
     expect(failedResult.lastError).toContain('[REDACTED]');
 
-    // Expired token -> TOKEN_EXPIRED without calling probeFn
+    // Expired access token -> TOKEN_EXPIRED without calling probeFn
     const expired = await service.createIntegration(wsA, {
       provider: 'google_business',
       authMode: 'oauth_managed',
@@ -506,6 +635,20 @@ describe('dual-mode auth resolver & deterministic health checks', () => {
     const expiredResult = await service.checkIntegrationHealth(wsA, expired.id, neverCalledProbe);
     expect(neverCalledProbe).not.toHaveBeenCalled();
     expect(expiredResult.healthStatus).toBe('TOKEN_EXPIRED');
+
+    // Expired refresh token -> REFRESH_REQUIRED without calling probeFn
+    const refreshExpired = await service.createIntegration(wsA, {
+      provider: 'youtube',
+      authMode: 'oauth_managed',
+      accountExternalId: 'yt-1',
+      secrets: { accessToken: 'ya29-live', refreshToken: '1//old' },
+      tokenExpiresAt: new Date(Date.now() + 3600_000),
+      refreshExpiresAt: new Date(Date.now() - 5_000),
+    });
+    const refreshResult = await service.checkIntegrationHealth(wsA, refreshExpired.id, neverCalledProbe);
+    expect(neverCalledProbe).not.toHaveBeenCalled();
+    expect(refreshResult.healthStatus).toBe('REFRESH_REQUIRED');
+    expect(refreshResult.healthy).toBe(false);
 
     // Wrong master key -> UNHEALTHY without leaking plaintext or throwing
     const wrongKeyService = new IntegrationsService({
