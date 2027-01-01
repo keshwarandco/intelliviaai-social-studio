@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Worker, type ConnectionOptions, type Job } from 'bullmq';
 import type { DirectChannel, TargetCountry } from '@intellivia/shared';
 
@@ -165,7 +166,7 @@ export async function executeDirectMessageJob(
 
   const idempotencyKey =
     jobData.idempotencyKey?.trim() ||
-    `msg:${jobData.workspaceId}:${jobData.contactId}:${jobData.channel}`;
+    `msg:${jobData.workspaceId}:${jobData.contactId}:${jobData.channel}:${randomUUID().slice(0, 8)}`;
   const reservationKey = jobData.creditReservationKey?.trim() || idempotencyKey;
   const provider = jobData.provider?.trim() || defaultProviderForChannel(jobData.channel);
 

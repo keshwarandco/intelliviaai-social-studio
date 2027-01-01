@@ -1,6 +1,14 @@
 'use client';
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { getRegulationProfile } from '@intellivia/shared';
 import { apiClient } from './api-client';
 import type { BillingSummary, WorkspaceSummary } from './types';
@@ -51,8 +59,18 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [billingSummary, setBillingSummary] = useState<BillingSummary | null>(null);
   const [authenticated, setAuthenticated] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
+  const refreshSeqRef = useRef(0);
+  const billingSeqRef = useRef(0);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const billingAbortRef = useRef<AbortController | null>(null);
 
   const refreshWorkspaces = useCallback(async () => {
+    refreshAbortRef.current?.abort();
+    billingAbortRef.current?.abort();
+    const requestId = ++refreshSeqRef.current;
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
+
     const token = apiClient.getAccessToken();
     if (!token) {
       setAuthenticated(false);
@@ -62,7 +80,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
     setLoading(true);
     try {
-      const res = await apiClient.listWorkspaces();
+      const res = await apiClient.listWorkspaces({ signal: controller.signal });
+      if (controller.signal.aborted || requestId !== refreshSeqRef.current) return;
       if (res.workspaces.length > 0) {
         setWorkspaces(res.workspaces);
         const storedId = apiClient.getActiveWorkspaceId();
@@ -72,37 +91,72 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         setActiveId(chosen);
         apiClient.setActiveWorkspaceId(chosen);
         setAuthenticated(true);
-        const summary = await apiClient.getBillingSummary().catch(() => null);
+        const billingRequestId = ++billingSeqRef.current;
+        const summary = await apiClient
+          .getBillingSummary({ signal: controller.signal })
+          .catch(() => null);
+        if (
+          controller.signal.aborted ||
+          requestId !== refreshSeqRef.current ||
+          billingRequestId !== billingSeqRef.current
+        ) {
+          return;
+        }
         setBillingSummary(summary);
       } else {
         setAuthenticated(false);
         setBillingSummary(null);
       }
     } catch {
+      if (controller.signal.aborted || requestId !== refreshSeqRef.current) return;
       setAuthenticated(false);
       setBillingSummary(null);
     } finally {
-      setLoading(false);
+      if (requestId === refreshSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void refreshWorkspaces();
+    return () => {
+      refreshAbortRef.current?.abort();
+      billingAbortRef.current?.abort();
+    };
   }, [refreshWorkspaces]);
 
   const setActiveWorkspaceId = useCallback(
     (workspaceId: string) => {
+      billingAbortRef.current?.abort();
+      const billingRequestId = ++billingSeqRef.current;
+      const controller = new AbortController();
+      billingAbortRef.current = controller;
+
       setActiveId(workspaceId);
       apiClient.setActiveWorkspaceId(workspaceId);
       if (authenticated) {
         setBillingSummary(null);
-        void apiClient.getBillingSummary().then(setBillingSummary).catch(() => setBillingSummary(null));
+        void apiClient
+          .getBillingSummary({ signal: controller.signal })
+          .then((summary) => {
+            if (controller.signal.aborted || billingRequestId !== billingSeqRef.current) return;
+            setBillingSummary(summary);
+          })
+          .catch(() => {
+            if (controller.signal.aborted || billingRequestId !== billingSeqRef.current) return;
+            setBillingSummary(null);
+          });
       }
     },
     [authenticated]
   );
 
   const logout = useCallback(async () => {
+    refreshAbortRef.current?.abort();
+    billingAbortRef.current?.abort();
+    refreshSeqRef.current += 1;
+    billingSeqRef.current += 1;
     await apiClient.logout();
     setAuthenticated(false);
     setWorkspaces(PREVIEW_WORKSPACES);

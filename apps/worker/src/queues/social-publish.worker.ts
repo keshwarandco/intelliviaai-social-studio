@@ -106,6 +106,11 @@ export interface SocialPublishRepo {
   ): Promise<PersistedSocialPostSnapshot | null>;
   markDispatching?(workspaceId: string, postId: string, leaseToken: string): Promise<void>;
   saveOutcome?(workspaceId: string, postId: string, outcome: DispatchOutcome): Promise<void>;
+  resolveTargetCredentials?(
+    workspaceId: string,
+    integrationId: string,
+    provider: string
+  ): Promise<Record<string, string> | null>;
 }
 
 export interface RedisLeaseClient {
@@ -324,6 +329,14 @@ export async function executeSocialDispatchJob(
       }
 
       try {
+        const resolvedCredentials =
+          target.credentials ??
+          (await repo?.resolveTargetCredentials?.(
+            jobData.workspaceId,
+            target.integrationId,
+            target.provider
+          )) ??
+          {};
         const res = await adapter.publish({
           postId: jobData.postId,
           workspaceId: jobData.workspaceId,
@@ -332,7 +345,7 @@ export async function executeSocialDispatchJob(
           title: jobData.title,
           caption: jobData.caption ?? '',
           mediaUrls: jobData.mediaUrls ?? [],
-          credentials: target.credentials ?? {},
+          credentials: resolvedCredentials,
         });
 
         const externalPostId =

@@ -149,15 +149,18 @@ export function registerAiStudioRoutes(
         const mode = body.mode ?? (!body.prompt && (body.headline || subject?.title) ? 'edge_poster' : 'gemini_visual');
 
         if (mode === 'edge_poster') {
-          const headline = body.headline ?? subject?.title;
+          const rawHeadline = body.headline ?? subject?.title;
+          const headline = rawHeadline?.trim().slice(0, 160).trim();
           if (!headline) {
             return await reply.code(400).send({ error: 'headline or subjectId is required for edge_poster mode' });
           }
+          const rawSubhead = body.subhead ?? subject?.subtitle;
+          const subhead = rawSubhead?.trim().slice(0, 240).trim();
           const primaryColor = body.primaryColor ?? brandKit?.primaryColor ?? '#0F172A';
           const mediaUrl = buildEdgeRenderUrl({
             webBaseUrl,
             headline,
-            subhead: body.subhead ?? subject?.subtitle,
+            subhead: subhead || undefined,
             primaryColor,
             accentColor: body.accentColor ?? brandKit?.accentColor,
             brandName: brandKit?.brandName,

@@ -91,6 +91,26 @@ describe('SocialPost, OutboxEvent, DeliveryReceipt models & SocialPostStateMachi
         ],
       })
     ).toThrow(/externalPostId/i);
+    expect(() =>
+      SocialPostStateMachine.transition('DISPATCHING', 'PUBLISHED', {
+        targetResults: [
+          { provider: 'meta_fb', status: 'PENDING', externalPostId: 'fb_1' },
+        ],
+      })
+    ).toThrow(/externalPostId/i);
+    expect(() =>
+      SocialPostStateMachine.transition('DISPATCHING', 'PUBLISHED', {
+        targetResults: [
+          { provider: 'meta_fb', status: 'DISPATCHING', externalPostId: 'fb_1' },
+        ],
+      })
+    ).toThrow(/externalPostId/i);
+
+    expect(
+      SocialPostStateMachine.transition('DISPATCHING', 'PUBLISHED', {
+        targetResults: [{ provider: 'meta_fb', status: 'PUBLISHED', externalPostId: 'fb_1' }],
+      })
+    ).toBe('PUBLISHED');
 
     expect(
       SocialPostStateMachine.transition('DISPATCHING', 'PUBLISHED', { externalPostId: 'fb_1' })
@@ -776,5 +796,64 @@ describe('Social & Messaging HTTP routes (RBAC, outbox, compliance preflight, cr
 
     const reverted = await socialStore.findById(wsAId, draft.id);
     expect(reverted?.state).toBe('APPROVED');
+  });
+
+  it('falls back to smsgatewayhub_dlt secrets.dltEntityId when workspaceCompliance.dltEntityId is unset', async () => {
+    const wsInId = new mongoose.Types.ObjectId().toHexString();
+    const orgInId = new mongoose.Types.ObjectId().toHexString();
+    const contactInId = new mongoose.Types.ObjectId().toHexString();
+
+    const messagingStore = new InMemoryMessagingStore();
+    messagingStore.seedWorkspaceConfig(wsInId, { country: 'IN' });
+    messagingStore.seedContact(wsInId, {
+      id: contactInId,
+      phone: '+919876543210',
+      country: 'IN',
+      timezone: 'Asia/Kolkata',
+      smsOptIn: true,
+    });
+
+    const integrationsService = new IntegrationsService({
+      store: createSimpleInMemoryIntegrationStore(),
+      vaultMasterKey: TEST_VAULT_KEY,
+    });
+    await integrationsService.createIntegration(wsInId, {
+      provider: 'smsgatewayhub_dlt',
+      authMode: 'byo_app_credentials',
+      secrets: {
+        apiKey: 'sgh-key-123',
+        senderHeader: 'INTLVA',
+        dltEntityId: '170199998888',
+      },
+    });
+
+    const outboxEvents: Array<Record<string, unknown>> = [];
+    const messagingService = new MessagingService({
+      store: messagingStore,
+      creditLedger: new CreditLedgerService(new InMemoryAtomicCreditStore({ [orgInId]: 0 })),
+      integrationsService,
+      enqueueOutbox: async (input) => {
+        outboxEvents.push(input as unknown as Record<string, unknown>);
+        return input;
+      },
+      now: () => new Date('2027-01-01T06:00:00Z'), // 11:30 IST (within 09-21 IST)
+    });
+
+    const res = await messagingService.sendDirectMessage({
+      workspaceId: wsInId,
+      organizationId: orgInId,
+      rawInput: {
+        contactId: contactInId,
+        channel: 'sms',
+        body: 'Your OTP is 4321',
+        dltTemplateId: '1107160001',
+      },
+    });
+
+    expect(res.httpStatus).toBe(202);
+    expect(res.decision.allowed).toBe(true);
+    expect(res.receipt.provider).toBe('smsgatewayhub_dlt');
+    expect(res.receipt.byokBypass).toBe(true);
+    expect((outboxEvents[0].payload as Record<string, unknown>).dltEntityId).toBe('170199998888');
   });
 });

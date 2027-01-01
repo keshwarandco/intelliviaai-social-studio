@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiClient, ApiClientError } from '../../../lib/api-client';
 import { useWorkspace } from '../../../lib/workspace-context';
 import type { SocialPostRecord } from '../../../lib/types';
@@ -33,22 +33,30 @@ export default function ApprovalsPage() {
   );
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const activeRequestIdRef = useRef(0);
 
   useEffect(() => {
+    const requestId = ++activeRequestIdRef.current;
+    const controller = new AbortController();
     setBusyId(null);
     setFeedback(null);
     setError(null);
     if (!authenticated) {
       setPosts(INITIAL_APPROVALS);
-      return;
+      return () => controller.abort();
     }
     setPosts([]);
     void apiClient
-      .listPosts()
-      .then((res) => setPosts(res.posts))
+      .listPosts({ signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
+        setPosts(res.posts);
+      })
       .catch((err) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
         setError(err instanceof Error ? err.message : 'Failed to load approval queue');
       });
+    return () => controller.abort();
   }, [authenticated, activeWorkspace.workspaceId]);
 
   function resolveScheduledIso(): string {

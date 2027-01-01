@@ -10,6 +10,7 @@ import {
 } from '../src/components/guard/role-gate';
 import { WorkspaceSwitcher } from '../src/components/workspace-switcher/workspace-switcher';
 import ApprovalsPage from '../src/app/(dashboard)/approvals/page';
+import IntegrationsPage from '../src/app/(dashboard)/integrations/page';
 import StudioPage from '../src/app/(dashboard)/studio/page';
 import { WorkspaceProvider } from '../src/lib/workspace-context';
 import { ApiClientError, apiClient } from '../src/lib/api-client';
@@ -172,5 +173,202 @@ describe('Modular Web Shell RBAC & Branded Client Approver View', () => {
       expect(screen.getByText('Insufficient credits')).toBeInTheDocument();
     });
     expect(screen.queryByText(/#BrandSafety/)).toBeNull();
+  });
+
+  it('resets CreativePanel generated/uploaded URLs on workspace switch and ignores stale billing fetches', async () => {
+    apiClient.setSession('tok-owner', 'ws-gb');
+    vi.spyOn(apiClient, 'listWorkspaces').mockResolvedValue({
+      workspaces: [
+        {
+          organizationId: 'org-1',
+          workspaceId: 'ws-gb',
+          name: 'UK Desk',
+          slug: 'uk-desk',
+          country: 'GB',
+          currency: 'GBP',
+          timezone: 'Europe/London',
+          locale: 'en-GB',
+          dataRegion: 'uk-eu',
+          role: 'ORG_OWNER',
+        },
+        {
+          organizationId: 'org-2',
+          workspaceId: 'ws-in',
+          name: 'India Desk',
+          slug: 'india-desk',
+          country: 'IN',
+          currency: 'INR',
+          timezone: 'Asia/Kolkata',
+          locale: 'en-IN',
+          dataRegion: 'in',
+          role: 'ORG_OWNER',
+        },
+      ],
+    });
+
+    let resolveWs1Billing!: (val: never) => void;
+    let billingCall = 0;
+    vi.spyOn(apiClient, 'getBillingSummary').mockImplementation(async () => {
+      billingCall += 1;
+      if (billingCall === 1) {
+        return {
+          organizationId: 'org-1',
+          gateway: 'stripe',
+          currency: 'GBP',
+          creditBalance: 500,
+          planCode: 'growth',
+          subscriptionStatus: 'active',
+        };
+      }
+      if (billingCall === 2) {
+        return new Promise((resolve) => {
+          resolveWs1Billing = resolve as (val: never) => void;
+        });
+      }
+      return {
+        organizationId: 'org-2',
+        gateway: 'razorpay',
+        currency: 'INR',
+        creditBalance: 999,
+        planCode: 'scale',
+        subscriptionStatus: 'active',
+      };
+    });
+
+    vi.spyOn(apiClient, 'generateImage').mockResolvedValue({
+      mode: 'edge_poster',
+      workspaceId: 'ws-gb',
+      format: '4:5',
+      dimensions: { width: 1080, height: 1350 },
+      mediaUrl: 'https://cdn.example.test/ws-gb-poster.png',
+      isAiGenerated: false,
+      costCredits: 0,
+    });
+
+    render(
+      <WorkspaceProvider>
+        <WorkspaceSwitcher />
+        <StudioPage />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Credits: 500/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Render Edge Poster/i }));
+    await waitFor(() => {
+      expect(screen.getByAltText('Creative visual preview')).toHaveAttribute(
+        'src',
+        'https://cdn.example.test/ws-gb-poster.png'
+      );
+    });
+
+    const wsSelect = screen.getByLabelText(/Active Workspace/i);
+    // Rapidly switch ws-gb -> ws-gb (triggers slow call #2) -> ws-in (triggers fast call #3)
+    fireEvent.change(wsSelect, { target: { value: 'ws-gb' } });
+    fireEvent.change(wsSelect, { target: { value: 'ws-in' } });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Credits: 999/)).toBeInTheDocument();
+    });
+
+    // Resolve stale WS1 billing response with 111; WS2's 999 must not be overwritten
+    resolveWs1Billing({
+      organizationId: 'org-1',
+      gateway: 'stripe',
+      currency: 'GBP',
+      creditBalance: 111,
+      planCode: 'starter',
+      subscriptionStatus: 'active',
+    } as never);
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText(/Credits: 999/)).toBeInTheDocument();
+    expect(screen.queryByText(/Credits: 111/)).toBeNull();
+    expect(screen.getByAltText('Creative visual preview').getAttribute('src')).toMatch(
+      /^\/api\/og\/creative\?/
+    );
+  });
+
+  it('submits compliance metadata fields from IntegrationsPage', async () => {
+    apiClient.setSession('tok-admin', 'ws-in');
+    vi.spyOn(apiClient, 'listWorkspaces').mockResolvedValue({
+      workspaces: [
+        {
+          organizationId: 'org-in',
+          workspaceId: 'ws-in',
+          name: 'India Desk',
+          slug: 'india-desk',
+          country: 'IN',
+          currency: 'INR',
+          timezone: 'Asia/Kolkata',
+          locale: 'en-IN',
+          dataRegion: 'in',
+          role: 'WORKSPACE_ADMIN',
+        },
+      ],
+    });
+    vi.spyOn(apiClient, 'getBillingSummary').mockResolvedValue({
+      organizationId: 'org-in',
+      gateway: 'razorpay',
+      currency: 'INR',
+      creditBalance: 250,
+      planCode: 'growth',
+      subscriptionStatus: 'active',
+    });
+    vi.spyOn(apiClient, 'listIntegrations').mockResolvedValue({ integrations: [] });
+    const createSpy = vi.spyOn(apiClient, 'createIntegration').mockResolvedValue({
+      integration: {
+        id: 'int-email-1',
+        workspaceId: 'ws-in',
+        provider: 'resend_email',
+        authMode: 'byo_app_credentials',
+        isByok: true,
+        status: 'active',
+        hasSecrets: true,
+        configuredSecretKeys: ['apiKey', 'fromEmail'],
+        healthStatus: 'DEGRADED',
+        capabilities: { analyticsRead: true },
+        metadata: {
+          emailDkimVerified: 'true',
+          physicalAddress: '42 Residency Rd, Bengaluru 560025',
+        },
+      },
+    });
+
+    render(
+      <WorkspaceProvider>
+        <IntegrationsPage />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Provider/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/Provider/i), { target: { value: 'resend_email' } });
+    fireEvent.change(screen.getByLabelText(/Resend API Key/i), { target: { value: 're_live_123' } });
+    fireEvent.change(screen.getByLabelText(/Verified From Email/i), {
+      target: { value: 'team@brand.in' },
+    });
+    fireEvent.change(screen.getByLabelText(/DKIM Domain Verified/i), { target: { value: 'true' } });
+    fireEvent.change(screen.getByLabelText(/Physical Mailing Address/i), {
+      target: { value: '42 Residency Rd, Bengaluru 560025' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Encrypt & Save Integration/i }));
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: 'resend_email',
+          metadata: {
+            emailDkimVerified: 'true',
+            physicalAddress: '42 Residency Rd, Bengaluru 560025',
+          },
+        })
+      );
+    });
   });
 });

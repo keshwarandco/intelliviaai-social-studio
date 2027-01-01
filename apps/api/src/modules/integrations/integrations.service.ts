@@ -590,6 +590,64 @@ export class IntegrationsService {
     return toPublicIntegration(stored);
   }
 
+  private resolveRecordCredentials(
+    record: StoredWorkspaceIntegration,
+    allowPlatformFallback: boolean,
+    notConfiguredMessage: string
+  ): ResolvedProviderCredentials {
+    if (record.encryptedSecrets) {
+      let secrets: Record<string, string>;
+      try {
+        const aad = buildIntegrationVaultAad(
+          record.encryptedSecrets.keyVersion,
+          record.workspaceId,
+          record.provider
+        );
+        secrets = decryptSecrets(record.encryptedSecrets, this.vaultMasterKey, aad);
+      } catch {
+        throw new IntegrationError(500, 'Failed to decrypt integration credentials');
+      }
+      return {
+        mode: record.authMode,
+        isByok: record.isByok,
+        secrets,
+      };
+    }
+
+    if (record.authMode === 'platform_managed' && allowPlatformFallback) {
+      const platformSecrets = clonePlatformSecrets(record.provider, this.getPlatformCredentials);
+      if (platformSecrets) {
+        return {
+          mode: 'platform_managed',
+          isByok: false,
+          secrets: platformSecrets,
+        };
+      }
+    }
+
+    throw new IntegrationError(503, notConfiguredMessage);
+  }
+
+  async resolveCredentialsByIntegrationId(
+    workspaceId: string,
+    integrationId: string,
+    options?: ResolveCredentialsOptions
+  ): Promise<ResolvedProviderCredentials> {
+    const allowPlatformFallback = options?.allowPlatformFallback ?? true;
+    const record = await this.store.findById(workspaceId, integrationId);
+    if (!record) {
+      throw new IntegrationError(404, 'Integration not found');
+    }
+    if (record.status !== 'active') {
+      throw new IntegrationError(404, `Integration ${integrationId} is not active`);
+    }
+    return this.resolveRecordCredentials(
+      record,
+      allowPlatformFallback,
+      `Credentials are not configured for integration ${integrationId}`
+    );
+  }
+
   async resolveProviderCredentials(
     workspaceId: string,
     provider: IntegrationProvider,
@@ -606,38 +664,9 @@ export class IntegrationsService {
       activeRecords.find((rec) => rec.authMode === 'platform_managed');
 
     if (selected) {
-      if (selected.encryptedSecrets) {
-        let secrets: Record<string, string>;
-        try {
-          const aad = buildIntegrationVaultAad(
-            selected.encryptedSecrets.keyVersion,
-            selected.workspaceId,
-            selected.provider
-          );
-          secrets = decryptSecrets(selected.encryptedSecrets, this.vaultMasterKey, aad);
-        } catch {
-          throw new IntegrationError(500, 'Failed to decrypt integration credentials');
-        }
-        return {
-          mode: selected.authMode,
-          isByok: selected.isByok,
-          secrets,
-        };
-      }
-
-      if (selected.authMode === 'platform_managed' && allowPlatformFallback) {
-        const platformSecrets = clonePlatformSecrets(provider, this.getPlatformCredentials);
-        if (platformSecrets) {
-          return {
-            mode: 'platform_managed',
-            isByok: false,
-            secrets: platformSecrets,
-          };
-        }
-      }
-
-      throw new IntegrationError(
-        503,
+      return this.resolveRecordCredentials(
+        selected,
+        allowPlatformFallback,
         `Credentials are not configured for integration provider ${provider}`
       );
     }

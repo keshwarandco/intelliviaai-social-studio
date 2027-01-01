@@ -279,6 +279,7 @@ export function createDefaultGatewayAdapters(opts: {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body: body.toString(),
+        signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) {
         throw new BillingError(502, `Stripe checkout session creation failed (${res.status})`, 'GATEWAY_ERROR');
@@ -315,6 +316,7 @@ export function createDefaultGatewayAdapters(opts: {
             ...(params.gstSummary.gstin ? { gstin: params.gstSummary.gstin } : {}),
           },
         }),
+        signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) {
         throw new BillingError(502, `Razorpay order creation failed (${res.status})`, 'GATEWAY_ERROR');

@@ -12,6 +12,7 @@
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@intellivia/api": "workspace:*",
     "@intellivia/shared": "workspace:*",
     "bullmq": "^5.66.0",
     "ioredis": "^5.4.2",

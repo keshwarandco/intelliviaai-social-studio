@@ -87,4 +87,15 @@ describe('IntelliviaApiClient & ApiHttpTransport', () => {
     await client.login({ email: 'a@b.com', password: 'password123' });
     expect(client.getActiveWorkspaceId()).toBe('ws-default');
   });
+
+  it('deleteSubject returns { ok: true, id } matching SubjectService contract', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, id: 'subj-99' }), { status: 200 })
+    );
+
+    const client = new IntelliviaApiClient('https://api.example.test');
+    client.setSession('tok-1', 'ws-1');
+    const deleted = await client.deleteSubject('subj-99');
+    expect(deleted).toEqual({ ok: true, id: 'subj-99' });
+  });
 });

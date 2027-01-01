@@ -150,7 +150,10 @@ export const ROLE_PERMISSIONS: Record<WorkspaceRole, ReadonlySet<Permission>> = 
  * Checks whether a workspace RBAC role grants the requested permission.
  */
 export function roleHasPermission(role: WorkspaceRole, permission: Permission): boolean {
-  return ROLE_PERMISSIONS[role]?.has(permission) ?? false;
+  if (!Object.hasOwn(ROLE_PERMISSIONS, role)) {
+    return false;
+  }
+  return ROLE_PERMISSIONS[role].has(permission);
 }
 
 export type PaymentGateway = 'stripe' | 'razorpay';

@@ -130,6 +130,7 @@ export interface IntegrationRecord {
     organicPosting?: boolean;
     pushAudience?: 'outbound_customer';
   };
+  metadata?: Record<string, string>;
 }
 
 export interface IndiaGstSummaryRecord {

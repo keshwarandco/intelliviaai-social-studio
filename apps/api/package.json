@@ -4,6 +4,16 @@
   "private": true,
   "type": "module",
   "main": "./dist/server.js",
+  "exports": {
+    ".": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./worker-runtime": {
+      "types": "./dist/worker-runtime.d.ts",
+      "default": "./dist/worker-runtime.js"
+    }
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start:lightsail": "node --max-old-space-size=128 dist/server.js",

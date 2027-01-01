@@ -105,3 +105,77 @@ export function buildValidatedSecrets(
     secrets: Object.keys(secrets).length > 0 ? secrets : undefined,
   };
 }
+
+export interface ComplianceMetadataFieldSpec {
+  key: 'dltEntityId' | 'a2p10dlcApproved' | 'emailDkimVerified' | 'physicalAddress';
+  label: string;
+  kind: 'text' | 'boolean';
+  placeholder?: string;
+}
+
+export const PROVIDER_COMPLIANCE_METADATA_FIELDS: Record<string, ComplianceMetadataFieldSpec[]> = {
+  smsgatewayhub_dlt: [
+    {
+      key: 'dltEntityId',
+      label: 'DLT Entity ID (Compliance Metadata)',
+      kind: 'text',
+      placeholder: '110100000001',
+    },
+  ],
+  msg91_dlt: [
+    {
+      key: 'dltEntityId',
+      label: 'DLT Entity ID (Compliance Metadata)',
+      kind: 'text',
+      placeholder: '110100000001',
+    },
+  ],
+  twilio_sms: [
+    {
+      key: 'a2p10dlcApproved',
+      label: 'A2P 10DLC Approved (US / CA SMS)',
+      kind: 'boolean',
+    },
+  ],
+  resend_email: [
+    {
+      key: 'emailDkimVerified',
+      label: 'DKIM Domain Verified (Email Compliance)',
+      kind: 'boolean',
+    },
+    {
+      key: 'physicalAddress',
+      label: 'Physical Mailing Address (US CAN-SPAM / CA CASL)',
+      kind: 'text',
+      placeholder: '123 Market St, Suite 400, Austin, TX 78701',
+    },
+  ],
+};
+
+export function getProviderComplianceMetadataFields(provider: string): ComplianceMetadataFieldSpec[] {
+  return PROVIDER_COMPLIANCE_METADATA_FIELDS[provider] ?? [];
+}
+
+export function buildValidatedMetadata(
+  provider: string,
+  values: Record<string, string>,
+  secrets?: Record<string, string>
+): Record<string, string> | undefined {
+  const fields = getProviderComplianceMetadataFields(provider);
+  const metadata: Record<string, string> = {};
+
+  for (const field of fields) {
+    const raw = (values[field.key] ?? '').trim();
+    if (field.kind === 'boolean') {
+      if (raw === 'true' || raw === 'false') {
+        metadata[field.key] = raw;
+      }
+    } else if (raw.length > 0) {
+      metadata[field.key] = raw;
+    } else if (field.key === 'dltEntityId' && secrets?.dltEntityId?.trim()) {
+      metadata.dltEntityId = secrets.dltEntityId.trim();
+    }
+  }
+
+  return Object.keys(metadata).length > 0 ? metadata : undefined;
+}

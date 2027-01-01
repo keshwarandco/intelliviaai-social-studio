@@ -434,9 +434,25 @@ describe('OutboxPoller, 9 provider adapters, and Lightsail boot guard', () => {
       dltEntityId: '17011234',
       senderHeader: 'INTLVA',
       dltTemplateId: '110799',
-      credentials: { apiKey: 'k1' },
+      credentials: { apiKey: 'k1', provider: 'msg91_dlt' },
     });
     expect(dltOk.externalMessageId).toBe('dlt_999');
+
+    const sghFetch = okFetch({ MessageData: [{ MessageId: 'sgh_msg_777' }] });
+    const sghAdapter = new DltSmsAdapter({ fetchImpl: sghFetch });
+    const sghOk = await sghAdapter.send({
+      to: '+919876543210',
+      body: 'OTP is 5678',
+      dltEntityId: '17011234',
+      senderHeader: 'INTLVA',
+      dltTemplateId: '110799',
+      credentials: { apiKey: 'sgh-secret-key', provider: 'smsgatewayhub_dlt' },
+    });
+    expect(sghOk.externalMessageId).toBe('sgh_msg_777');
+    expect(sghFetch.mock.calls[0][0]).toBe('https://www.smsgatewayhub.com/api/mt/SendSMS');
+    expect(String((sghFetch.mock.calls[0][1] as RequestInit).body)).toContain('"APIKey":"sgh-secret-key"');
+    expect(String((sghFetch.mock.calls[0][1] as RequestInit).body)).toContain('"EntityId":"17011234"');
+    expect(String((sghFetch.mock.calls[0][1] as RequestInit).body)).toContain('"DLTTemplateId":"110799"');
   });
 
   it('enforces Lightsail shared concurrency <= 2, Redis noeviction, and BullMQ prefix intellivia', async () => {
@@ -692,5 +708,76 @@ describe('OutboxPoller, 9 provider adapters, and Lightsail boot guard', () => {
     );
     expect(dmReceipt.status).toBe('SENT');
     expect(dmReceipt.externalMessageId).toBe('re_wired_1');
+  });
+
+  it('resolves decrypted target credentials via repo.resolveTargetCredentials and assigns unique fallback DM keys', async () => {
+    const publishSpy = vi.fn().mockResolvedValue({ externalPostId: 'fb_vault_1' });
+    const resolveTargetCredentials = vi
+      .fn()
+      .mockResolvedValue({ accessToken: 'decrypted-fb-token', pageId: 'pg-42' });
+
+    const outcome = await executeSocialDispatchJob(
+      {
+        postId: 'p-vault',
+        workspaceId: 'ws1',
+        targets: [{ provider: 'meta_fb', integrationId: 'int-fb-42' }],
+        leaseToken: 'lease-v1',
+      },
+      { meta_fb: { publish: publishSpy } },
+      { resolveTargetCredentials }
+    );
+
+    expect(outcome.nextState).toBe('PUBLISHED');
+    expect(resolveTargetCredentials).toHaveBeenCalledWith('ws1', 'int-fb-42', 'meta_fb');
+    expect(publishSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        credentials: { accessToken: 'decrypted-fb-token', pageId: 'pg-42' },
+      })
+    );
+
+    const dmA = await executeDirectMessageJob(
+      { workspaceId: 'ws1', organizationId: 'org1', channel: 'email', contactId: 'c1' },
+      {
+        preflight: () => ({ allowed: true }),
+        send: vi.fn().mockResolvedValue({ externalMessageId: 're_1' }),
+      }
+    );
+    const dmB = await executeDirectMessageJob(
+      { workspaceId: 'ws1', organizationId: 'org1', channel: 'email', contactId: 'c1' },
+      {
+        preflight: () => ({ allowed: true }),
+        send: vi.fn().mockResolvedValue({ externalMessageId: 're_2' }),
+      }
+    );
+    expect(dmA.idempotencyKey).toMatch(/^msg:ws1:c1:email:[0-9a-f-]{8}$/);
+    expect(dmB.idempotencyKey).toMatch(/^msg:ws1:c1:email:[0-9a-f-]{8}$/);
+    expect(dmA.idempotencyKey).not.toBe(dmB.idempotencyKey);
+  });
+
+  it('enforces REDIS_DB=2 in shared mode, rejects blank WORKER_CONCURRENCY, and validates Mongo env when required', () => {
+    expect(() =>
+      parseWorkerEnv({
+        DEPLOYMENT_MODE: 'shared',
+        REDIS_DB: '0',
+      })
+    ).toThrow(/REDIS_DB/);
+
+    expect(() =>
+      parseWorkerEnv({
+        DEPLOYMENT_MODE: 'shared',
+        WORKER_CONCURRENCY: '   ',
+      })
+    ).toThrow(/WORKER_CONCURRENCY/);
+
+    expect(() =>
+      parseWorkerEnv(
+        {
+          DEPLOYMENT_MODE: 'shared',
+          REDIS_DB: '2',
+          WORKER_CONCURRENCY: '2',
+        },
+        { requireMongo: true }
+      )
+    ).toThrow(/MONGODB_URI/);
   });
 });

@@ -123,7 +123,7 @@ export function registerLegacyRoutes(app: FastifyInstance, options: LegacyRoutes
   // 9: Legacy Auth Login
   app.post('/api/auth/login', async (request, reply) => {
     try {
-      if (!enforceRateLimit(loginLimiter, request, reply, 'login')) return;
+      if (!(await enforceRateLimit(loginLimiter, request, reply, 'login'))) return;
       return await reply.code(200).send(await service.login(request.body));
     } catch (err) {
       return handleLegacyRouteError(reply, err);
@@ -142,7 +142,7 @@ export function registerLegacyRoutes(app: FastifyInstance, options: LegacyRoutes
 
   app.post('/api/leads', async (request, reply) => {
     try {
-      if (!enforceRateLimit(intakeLimiter, request, reply, 'leads')) return;
+      if (!(await enforceRateLimit(intakeLimiter, request, reply, 'leads'))) return;
       return await reply.code(201).send(await service.createLead(request.body));
     } catch (err) {
       return handleLegacyRouteError(reply, err);
@@ -174,7 +174,7 @@ export function registerLegacyRoutes(app: FastifyInstance, options: LegacyRoutes
       if (!isOriginAllowed(origin, allowedOrigins)) {
         return await reply.code(403).send({ error: 'Origin not allowed' });
       }
-      if (!enforceRateLimit(chatProxyLimiter, request, reply, 'chat')) return;
+      if (!(await enforceRateLimit(chatProxyLimiter, request, reply, 'chat'))) return;
       return await reply.code(200).send(await service.proxyChat(request.body));
     } catch (err) {
       return handleLegacyRouteError(reply, err);
@@ -183,7 +183,7 @@ export function registerLegacyRoutes(app: FastifyInstance, options: LegacyRoutes
 
   app.post('/api/leads/chatbot', async (request, reply) => {
     try {
-      if (!enforceRateLimit(intakeLimiter, request, reply, 'chatbot')) return;
+      if (!(await enforceRateLimit(intakeLimiter, request, reply, 'chatbot'))) return;
       return await reply.code(201).send(await service.createChatbotLead(request.body));
     } catch (err) {
       return handleLegacyRouteError(reply, err);
@@ -192,7 +192,7 @@ export function registerLegacyRoutes(app: FastifyInstance, options: LegacyRoutes
 
   app.post('/api/chat-events', async (request, reply) => {
     try {
-      if (!enforceRateLimit(chatEventLimiter, request, reply, 'chat-events')) return;
+      if (!(await enforceRateLimit(chatEventLimiter, request, reply, 'chat-events'))) return;
       return await reply.code(201).send(await service.recordChatEvent(request.body));
     } catch (err) {
       return handleLegacyRouteError(reply, err);
@@ -242,7 +242,7 @@ export function registerLegacyRoutes(app: FastifyInstance, options: LegacyRoutes
   // 21: Submissions
   app.post('/api/submissions', async (request, reply) => {
     try {
-      if (!enforceRateLimit(intakeLimiter, request, reply, 'submissions')) return;
+      if (!(await enforceRateLimit(intakeLimiter, request, reply, 'submissions'))) return;
       return await reply.code(201).send(await service.createSubmission(request.body));
     } catch (err) {
       return handleLegacyRouteError(reply, err);

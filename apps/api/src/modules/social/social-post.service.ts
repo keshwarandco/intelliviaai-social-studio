@@ -78,8 +78,7 @@ export class SocialPostStateMachine {
         const allVerified = targets.every(
           (t) =>
             hasNonEmptyId(t.externalPostId) &&
-            t.status !== 'FAILED' &&
-            t.status !== 'DELIVERY_UNKNOWN'
+            (t.status === undefined || t.status === 'PUBLISHED')
         );
         if (!allVerified) {
           throw new SocialPostError(

@@ -93,14 +93,14 @@ export function createLegacyRouteHelpers(service: LegacyService, jwtSecret: stri
     return { authenticated: ok, aborted: !ok };
   }
 
-  function enforceRateLimit(
+  async function enforceRateLimit(
     limiter: SlidingWindowRateLimiter,
     request: FastifyRequest,
     reply: FastifyReply,
     bucket: string
-  ): boolean {
+  ): Promise<boolean> {
     if (!limiter.consume(`${bucket}:${request.ip}`)) {
-      void reply.code(429).send({ error: 'Too many requests' });
+      await reply.code(429).send({ error: 'Too many requests' });
       return false;
     }
     return true;

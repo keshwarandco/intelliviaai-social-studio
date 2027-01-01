@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiClient, ApiClientError } from '../../../lib/api-client';
 import { useWorkspace } from '../../../lib/workspace-context';
 import type { AiCopyVariation } from '../../../lib/types';
@@ -13,6 +13,8 @@ export default function StudioPage() {
   const [variations, setVariations] = useState<AiCopyVariation[]>([]);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const activeWsRef = useRef(activeWorkspace.workspaceId);
+  activeWsRef.current = activeWorkspace.workspaceId;
 
   useEffect(() => {
     setVariations([]);
@@ -21,6 +23,7 @@ export default function StudioPage() {
   }, [activeWorkspace.workspaceId, authenticated]);
 
   async function handleGenerateCopy() {
+    const targetWorkspaceId = activeWorkspace.workspaceId;
     setStatus(null);
     setError(null);
     try {
@@ -30,11 +33,13 @@ export default function StudioPage() {
         prompt,
         count: 2,
       });
+      if (activeWsRef.current !== targetWorkspaceId) return;
       setVariations(res.variations);
       setStatus(
         `Generated via ${res.provider} (${res.model})${res.isByok ? ' [BYOK]' : ''} · ${res.costCredits} credits`
       );
     } catch (err) {
+      if (activeWsRef.current !== targetWorkspaceId) return;
       if (!authenticated && !(err instanceof ApiClientError)) {
         const body = `${prompt} — tailored for ${channel} (${activeWorkspace.locale}).`;
         const disclaimer = 'Individual results vary.';
@@ -152,7 +157,7 @@ export default function StudioPage() {
           </div>
         </div>
 
-        <CreativePanel onStatus={setStatus} onError={setError} />
+        <CreativePanel key={activeWorkspace.workspaceId} onStatus={setStatus} onError={setError} />
       </div>
     </div>
   );

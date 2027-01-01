@@ -304,8 +304,32 @@ export class MessagingService {
       return buildReplayResult(existingReceipt);
     }
 
+    let effectiveWsConfig = wsConfig;
+    let prefetchedCreds: Awaited<ReturnType<IntegrationsService['resolveProviderCredentials']>> | null = null;
+    const isDltProvider = provider === 'smsgatewayhub_dlt' || provider === 'msg91_dlt';
+    const needsDltFallback = isDltProvider && !wsConfig.dltEntityId?.trim();
+    const needsPhysicalAddressFallback =
+      parsed.channel === 'email' && !wsConfig.physicalAddress?.trim();
+
+    if (needsDltFallback || needsPhysicalAddressFallback) {
+      prefetchedCreds = await this.integrationsService
+        .resolveProviderCredentials(params.workspaceId, provider)
+        .catch(() => null);
+      if (prefetchedCreds) {
+        effectiveWsConfig = {
+          ...wsConfig,
+          ...(needsDltFallback && prefetchedCreds.secrets.dltEntityId?.trim()
+            ? { dltEntityId: prefetchedCreds.secrets.dltEntityId.trim() }
+            : {}),
+          ...(needsPhysicalAddressFallback && prefetchedCreds.secrets.physicalAddress?.trim()
+            ? { physicalAddress: prefetchedCreds.secrets.physicalAddress.trim() }
+            : {}),
+        };
+      }
+    }
+
     const decision = checkRecipientCompliance({
-      workspace: wsConfig,
+      workspace: effectiveWsConfig,
       contact,
       channel: parsed.channel,
       nowUtc: this.now(),
@@ -350,17 +374,19 @@ export class MessagingService {
       }
     }
 
-    let resolvedCreds;
-    try {
-      resolvedCreds = await this.integrationsService.resolveProviderCredentials(
-        params.workspaceId,
-        provider
-      );
-    } catch (err) {
-      if (err instanceof IntegrationError) {
-        throw new MessagingError(err.statusCode, err.message);
+    let resolvedCreds = prefetchedCreds;
+    if (!resolvedCreds) {
+      try {
+        resolvedCreds = await this.integrationsService.resolveProviderCredentials(
+          params.workspaceId,
+          provider
+        );
+      } catch (err) {
+        if (err instanceof IntegrationError) {
+          throw new MessagingError(err.statusCode, err.message);
+        }
+        throw err;
       }
-      throw err;
     }
 
     const reservationKey = `messaging:${idempotencyKey}`;

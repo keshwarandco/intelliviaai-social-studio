@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ASPECT_RATIOS,
   BRAND_TONES,
@@ -24,6 +24,7 @@ export default function BrandKitPage() {
   const [aiDisclosureEnabled, setAiDisclosureEnabled] = useState(true);
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const activeRequestIdRef = useRef(0);
 
   const resetToWorkspaceDefaults = useCallback(() => {
     setBrandName(activeWorkspace.name);
@@ -38,14 +39,17 @@ export default function BrandKitPage() {
   }, [activeWorkspace.name, activeWorkspace.country]);
 
   useEffect(() => {
+    const requestId = ++activeRequestIdRef.current;
+    const controller = new AbortController();
     setStatus(null);
     setError(null);
     resetToWorkspaceDefaults();
-    if (!authenticated) return;
+    if (!authenticated) return () => controller.abort();
 
     void apiClient
-      .getBrandKit()
+      .getBrandKit({ signal: controller.signal })
       .then(({ brandKit }) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
         if (!brandKit) {
           resetToWorkspaceDefaults();
           return;
@@ -61,8 +65,10 @@ export default function BrandKitPage() {
         setAiDisclosureEnabled(brandKit.aiDisclosureEnabled);
       })
       .catch((err) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
         setError(err instanceof Error ? err.message : 'Failed to load Brand Kit');
       });
+    return () => controller.abort();
   }, [authenticated, activeWorkspace.workspaceId, resetToWorkspaceDefaults]);
 
   function toggleRatio(ratio: AspectRatio) {

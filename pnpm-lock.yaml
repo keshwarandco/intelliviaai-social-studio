@@ -131,6 +131,9 @@ importers:
 
   apps/worker:
     dependencies:
+      '@intellivia/api':
+        specifier: workspace:*
+        version: link:../api
       '@intellivia/shared':
         specifier: workspace:*
         version: link:../../packages/shared

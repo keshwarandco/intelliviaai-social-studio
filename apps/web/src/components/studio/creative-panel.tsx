@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ASPECT_RATIOS, type AspectRatio } from '@intellivia/shared';
 import { apiClient, ApiClientError } from '../../lib/api-client';
 import { useWorkspace } from '../../lib/workspace-context';
@@ -22,6 +22,15 @@ export function CreativePanel({ onStatus, onError }: CreativePanelProps) {
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploadedUrl, setUploadedUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!authenticated) {
+      setGeneratedMediaUrl(null);
+      setSelectedFile(null);
+      setUploadedUrl(null);
+      setBusy(false);
+    }
+  }, [authenticated]);
 
   const previewUrl = useMemo(() => {
     if (generatedMediaUrl) return generatedMediaUrl;

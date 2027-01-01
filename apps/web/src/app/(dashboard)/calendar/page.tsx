@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   PUBLICATION_STATES,
   roleHasPermission,
@@ -56,26 +56,39 @@ export default function CalendarPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const activeRequestIdRef = useRef(0);
 
   useEffect(() => {
+    const requestId = ++activeRequestIdRef.current;
+    const controller = new AbortController();
     setFeedback(null);
     setError(null);
     setBusyId(null);
     if (!authenticated) {
       setPosts(PREVIEW_QUEUE);
       setIntegrations([]);
-      return;
+      return () => controller.abort();
     }
     setPosts([]);
     setIntegrations([]);
     void apiClient
-      .listPosts()
-      .then((res) => setPosts(res.posts))
-      .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load posts'));
+      .listPosts({ signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
+        setPosts(res.posts);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
+        setError(err instanceof Error ? err.message : 'Failed to load posts');
+      });
     void apiClient
-      .listIntegrations()
-      .then((res) => setIntegrations(res.integrations))
+      .listIntegrations({ signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
+        setIntegrations(res.integrations);
+      })
       .catch(() => undefined);
+    return () => controller.abort();
   }, [authenticated, activeWorkspace.workspaceId]);
 
   const canSubmit = roleHasPermission(activeWorkspace.role, 'social:submit');
@@ -186,6 +199,7 @@ export default function CalendarPage() {
 
       <RoleGate role={activeWorkspace.role} permission="social:draft">
         <DraftForm
+          key={activeWorkspace.workspaceId}
           integrations={integrations}
           scheduleAt={scheduleAt}
           onScheduleAtChange={setScheduleAt}

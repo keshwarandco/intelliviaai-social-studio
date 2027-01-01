@@ -1,10 +1,12 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { apiClient, ApiClientError } from '../../../lib/api-client';
 import {
   INTEGRATION_PROVIDER_OPTIONS,
+  buildValidatedMetadata,
   buildValidatedSecrets,
+  getProviderComplianceMetadataFields,
   getProviderCredentialFields,
 } from '../../../lib/provider-credentials';
 import { useWorkspace } from '../../../lib/workspace-context';
@@ -18,30 +20,42 @@ export default function IntegrationsPage() {
   const [authMode, setAuthMode] = useState<IntegrationRecord['authMode']>('byo_app_credentials');
   const [accountName, setAccountName] = useState('');
   const [credentialValues, setCredentialValues] = useState<Record<string, string>>({});
+  const [metadataValues, setMetadataValues] = useState<Record<string, string>>({});
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const activeRequestIdRef = useRef(0);
 
   const credentialFields = useMemo(() => getProviderCredentialFields(provider), [provider]);
+  const metadataFields = useMemo(() => getProviderComplianceMetadataFields(provider), [provider]);
 
   useEffect(() => {
+    const requestId = ++activeRequestIdRef.current;
+    const controller = new AbortController();
     setIntegrations([]);
     setAccountName('');
     setCredentialValues({});
+    setMetadataValues({});
     setStatus(null);
     setError(null);
-    if (!authenticated) return;
+    if (!authenticated) return () => controller.abort();
 
     void apiClient
-      .listIntegrations()
-      .then((res) => setIntegrations(res.integrations))
+      .listIntegrations({ signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
+        setIntegrations(res.integrations);
+      })
       .catch((err) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
         setError(err instanceof Error ? err.message : 'Failed to load integrations');
       });
+    return () => controller.abort();
   }, [authenticated, activeWorkspace.workspaceId]);
 
   function handleProviderChange(nextProvider: string) {
     setProvider(nextProvider);
     setCredentialValues({});
+    setMetadataValues({});
     setError(null);
   }
 
@@ -55,6 +69,7 @@ export default function IntegrationsPage() {
       setError(validation.error);
       return;
     }
+    const metadata = buildValidatedMetadata(provider, metadataValues, validation.secrets);
 
     try {
       const { integration } = await apiClient.createIntegration({
@@ -62,9 +77,11 @@ export default function IntegrationsPage() {
         authMode,
         accountName: accountName.trim() || undefined,
         secrets: validation.secrets,
+        metadata,
       });
       setIntegrations((prev) => [integration, ...prev]);
       setCredentialValues({});
+      setMetadataValues({});
       setAccountName('');
       setStatus(`Connected ${integration.provider} (${integration.authMode}) — secrets encrypted & redacted.`);
     } catch (err) {
@@ -179,6 +196,34 @@ export default function IntegrationsPage() {
                 placeholder={field.placeholder}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
+            </label>
+          ))}
+
+          {metadataFields.map((field) => (
+            <label key={field.key} className="block text-xs font-medium text-slate-700">
+              {field.label}
+              {field.kind === 'boolean' ? (
+                <select
+                  value={metadataValues[field.key] ?? 'false'}
+                  onChange={(e) =>
+                    setMetadataValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="false">false</option>
+                  <option value="true">true</option>
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={metadataValues[field.key] ?? ''}
+                  onChange={(e) =>
+                    setMetadataValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                  }
+                  placeholder={field.placeholder}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              )}
             </label>
           ))}
 

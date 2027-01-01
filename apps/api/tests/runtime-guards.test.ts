@@ -105,4 +105,32 @@ describe('runtime startup guards', () => {
     const checkAssignable = (client: Redis) => assertRedisNoEviction(client);
     expect(typeof checkAssignable).toBe('function');
   });
+
+  it('rejects whitespace-only JWT_SECRET and non-redis REDIS_URL schemes', () => {
+    const baseEnv = {
+      MONGODB_URI: 'mongodb+srv://user:pass@cluster/intellivia_saas',
+      JWT_SECRET: 'x'.repeat(32),
+      VAULT_MASTER_KEY: 'a'.repeat(64),
+    };
+
+    expect(() =>
+      parseApiEnv({
+        ...baseEnv,
+        JWT_SECRET: ' '.repeat(32),
+      })
+    ).toThrow(/JWT_SECRET/);
+
+    expect(() =>
+      parseApiEnv({
+        ...baseEnv,
+        REDIS_URL: 'https://redis.example.com:6379',
+      })
+    ).toThrow(/REDIS_URL/);
+
+    const tlsRedis = parseApiEnv({
+      ...baseEnv,
+      REDIS_URL: 'rediss://user:pass@redis.example.com:6380',
+    });
+    expect(tlsRedis.REDIS_URL).toBe('rediss://user:pass@redis.example.com:6380');
+  });
 });

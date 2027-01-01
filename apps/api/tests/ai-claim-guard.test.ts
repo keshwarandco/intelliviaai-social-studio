@@ -802,19 +802,55 @@ describe('AI Studio Fastify routes & RBAC', () => {
     });
 
     const subjectService = new SubjectService({
-      store: makeInMemorySubjectStore({
-        id: 'subj-1',
-        workspaceId: wsId,
-        subjectType: 'service',
-        title: 'Spring Physio Checkup',
-        subtitle: '45-min assessment',
-        mediaAssets: [],
-        attributes: {},
-        complianceFacts: ['HCPC registered'],
-        status: 'active',
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      }),
+      store: {
+        async listByWorkspace() {
+          return [];
+        },
+        async findById(workspaceId, subjectId) {
+          if (workspaceId !== wsId) return null;
+          if (subjectId === 'subj-1') {
+            return {
+              id: 'subj-1',
+              workspaceId: wsId,
+              subjectType: 'service',
+              title: 'Spring Physio Checkup',
+              subtitle: '45-min assessment',
+              mediaAssets: [],
+              attributes: {},
+              complianceFacts: ['HCPC registered'],
+              status: 'active',
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            };
+          }
+          if (subjectId === 'subj-long') {
+            return {
+              id: 'subj-long',
+              workspaceId: wsId,
+              subjectType: 'product',
+              title: 'A'.repeat(200),
+              subtitle: 'B'.repeat(300),
+              mediaAssets: [],
+              attributes: {},
+              complianceFacts: [],
+              status: 'active',
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            };
+          }
+          return null;
+        },
+        async create(data) {
+          const now = new Date();
+          return { ...data, id: 'subj-1', createdAt: now, updatedAt: now };
+        },
+        async updateById() {
+          return null;
+        },
+        async deleteById() {
+          return false;
+        },
+      },
     });
 
     const unifiedAIService = new UnifiedAIService({
@@ -907,6 +943,17 @@ describe('AI Studio Fastify routes & RBAC', () => {
     expect(edgeImgRes.json().mode).toBe('edge_poster');
     expect(edgeImgRes.json().mediaUrl).toContain('/api/og/creative?');
     expect(edgeImgRes.json().costCredits).toBe(0);
+
+    const longEdgeImgRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/ai/image',
+      headers: { authorization: `Bearer ${creatorToken}`, 'x-workspace-id': wsId },
+      payload: { mode: 'edge_poster', subjectId: 'subj-long', format: '1:1' },
+    });
+    expect(longEdgeImgRes.statusCode).toBe(200);
+    const parsedLongUrl = new URL(longEdgeImgRes.json().mediaUrl);
+    expect(parsedLongUrl.searchParams.get('headline')).toHaveLength(160);
+    expect(parsedLongUrl.searchParams.get('subhead')).toHaveLength(240);
 
     const geminiImgRes = await app.inject({
       method: 'POST',

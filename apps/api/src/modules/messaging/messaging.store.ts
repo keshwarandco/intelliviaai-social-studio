@@ -9,10 +9,14 @@ import {
 import { WorkspaceModel } from '../../models/workspace.model.js';
 import { WorkspaceIntegrationModel } from '../../models/workspace-integration.model.js';
 import { isValidObjectIdValue } from '../../plugins/tenant-plugin.js';
-import type {
+import {
   ContactComplianceState,
   WorkspaceComplianceConfig,
 } from '../compliance/preflight.service.js';
+import { buildIntegrationVaultAad } from '../integrations/integrations.service.js';
+import { decryptSecrets } from '../integrations/vault-crypto.js';
+
+const VAULT_KEY_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
 
 export class MessagingError extends Error {
   public readonly statusCode: number;
@@ -114,7 +118,20 @@ function mapMongoReceipt(doc: LeanReceipt): StoredDeliveryReceipt {
   };
 }
 
+export interface MongoMessagingStoreOptions {
+  vaultMasterKey?: string;
+  rawEnv?: Record<string, string | undefined>;
+}
+
 export class MongoMessagingStore implements MessagingStore {
+  private readonly vaultMasterKey?: string;
+  private readonly rawEnv: Record<string, string | undefined>;
+
+  constructor(options: MongoMessagingStoreOptions = {}) {
+    this.vaultMasterKey = options.vaultMasterKey;
+    this.rawEnv = options.rawEnv ?? process.env;
+  }
+
   async findContact(workspaceId: string, contactId: string): Promise<ContactMessagingTarget | null> {
     if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(contactId)) return null;
     const doc = await ContactModel.findOne({ workspaceId, _id: contactId }).lean();
@@ -146,7 +163,7 @@ export class MongoMessagingStore implements MessagingStore {
       workspaceId,
       status: 'active',
     })
-      .select('provider metadata')
+      .select('provider authMode metadata +encryptedSecrets')
       .lean();
 
     let dltEntityId: string | undefined;
@@ -154,23 +171,56 @@ export class MongoMessagingStore implements MessagingStore {
     let emailDkimVerified = false;
     let physicalAddress: string | undefined;
 
+    const effectiveVaultKey = this.vaultMasterKey ?? this.rawEnv.VAULT_MASTER_KEY;
+    const canDecrypt = typeof effectiveVaultKey === 'string' && VAULT_KEY_HEX_REGEX.test(effectiveVaultKey);
+
     for (const item of integrations) {
       const meta =
         item.metadata instanceof Map
           ? Object.fromEntries(item.metadata.entries())
           : (item.metadata as Record<string, string> | undefined);
-      if (!meta) continue;
-      if (!dltEntityId && typeof meta.dltEntityId === 'string') {
-        dltEntityId = meta.dltEntityId;
+      if (meta) {
+        if (!dltEntityId && typeof meta.dltEntityId === 'string' && meta.dltEntityId.trim()) {
+          dltEntityId = meta.dltEntityId.trim();
+        }
+        if (meta.a2p10dlcApproved === 'true') {
+          a2p10dlcApproved = true;
+        }
+        if (meta.emailDkimVerified === 'true') {
+          emailDkimVerified = true;
+        }
+        if (!physicalAddress && typeof meta.physicalAddress === 'string' && meta.physicalAddress.trim()) {
+          physicalAddress = meta.physicalAddress.trim();
+        }
       }
-      if (meta.a2p10dlcApproved === 'true') {
-        a2p10dlcApproved = true;
+
+      const isDltProvider = item.provider === 'smsgatewayhub_dlt' || item.provider === 'msg91_dlt';
+      const isEmailProvider = item.provider === 'resend_email' || item.provider === 'aws_ses';
+
+      if (canDecrypt && item.encryptedSecrets && ((!dltEntityId && isDltProvider) || (!physicalAddress && isEmailProvider))) {
+        try {
+          const aad = buildIntegrationVaultAad(
+            item.encryptedSecrets.keyVersion,
+            workspaceId,
+            item.provider
+          );
+          const secrets = decryptSecrets(item.encryptedSecrets, effectiveVaultKey, aad);
+          if (!dltEntityId && isDltProvider && typeof secrets.dltEntityId === 'string' && secrets.dltEntityId.trim()) {
+            dltEntityId = secrets.dltEntityId.trim();
+          }
+          if (!physicalAddress && isEmailProvider && typeof secrets.physicalAddress === 'string' && secrets.physicalAddress.trim()) {
+            physicalAddress = secrets.physicalAddress.trim();
+          }
+        } catch {
+          // Ignore malformed/unreadable encrypted blob during metadata scan
+        }
       }
-      if (meta.emailDkimVerified === 'true') {
-        emailDkimVerified = true;
-      }
-      if (!physicalAddress && typeof meta.physicalAddress === 'string') {
-        physicalAddress = meta.physicalAddress;
+
+      if (!dltEntityId && isDltProvider && item.authMode === 'platform_managed') {
+        const envDlt = this.rawEnv.DLT_ENTITY_ID?.trim();
+        if (envDlt) {
+          dltEntityId = envDlt;
+        }
       }
     }
 

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { SUBJECT_TYPES, type MarketingSubjectType } from '@intellivia/shared';
 import { apiClient, ApiClientError } from '../../../lib/api-client';
 import { useWorkspace } from '../../../lib/workspace-context';
@@ -35,21 +35,37 @@ export default function CatalogPage() {
   const [factsText, setFactsText] = useState('');
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const activeRequestIdRef = useRef(0);
 
   useEffect(() => {
+    setSubjectType('product');
+    setTitle('');
+    setSubtitle('');
+    setPriceAmount('99');
+    setFactsText('');
+  }, [authenticated, activeWorkspace.workspaceId]);
+
+  useEffect(() => {
+    const requestId = ++activeRequestIdRef.current;
+    const controller = new AbortController();
     setMessage(null);
     setError(null);
     if (!authenticated) {
       setSubjects(PREVIEW_SUBJECTS);
-      return;
+      return () => controller.abort();
     }
     setSubjects([]);
     void apiClient
-      .listSubjects(filterType === 'all' ? undefined : filterType)
-      .then((res) => setSubjects(res.subjects))
+      .listSubjects(filterType === 'all' ? undefined : filterType, { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
+        setSubjects(res.subjects);
+      })
       .catch((err) => {
+        if (controller.signal.aborted || requestId !== activeRequestIdRef.current) return;
         setError(err instanceof Error ? err.message : 'Failed to load catalog subjects');
       });
+    return () => controller.abort();
   }, [authenticated, filterType, activeWorkspace.workspaceId]);
 
   async function handleCreate(event: React.FormEvent) {

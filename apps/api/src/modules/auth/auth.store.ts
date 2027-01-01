@@ -382,7 +382,7 @@ export function createMongoAuthStore(): AuthStore {
       for (const member of memberships) {
         const ws = wsMap.get(member.workspaceId.toHexString());
         const org = ws ? orgMap.get(ws.organizationId.toHexString()) : undefined;
-        if (!ws || !org) continue;
+        if (!ws || !org || !member.organizationId.equals(ws.organizationId)) continue;
         results.push({
           organizationId: org._id.toHexString(),
           workspaceId: ws._id.toHexString(),
@@ -392,7 +392,7 @@ export function createMongoAuthStore(): AuthStore {
           currency: ws.currency,
           timezone: ws.timezone,
           locale: ws.locale,
-          dataRegion: ws.dataRegion,
+          dataRegion: org.dataRegion,
           role: member.role,
         });
       }

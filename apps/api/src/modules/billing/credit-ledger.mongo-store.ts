@@ -146,7 +146,11 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
       ).lean();
 
       if (!updatedOrg) {
-        await CreditLedgerModel.deleteOne({ idempotencyKey: input.idempotencyKey, status: 'pending' });
+        await CreditLedgerModel.deleteOne({
+          idempotencyKey: input.idempotencyKey,
+          organizationId: input.organizationId,
+          status: 'pending',
+        });
         const orgExists = await OrganizationModel.exists({ _id: input.organizationId });
         if (!orgExists) {
           throw new CreditLedgerError(404, 'Organization not found', 'ORG_NOT_FOUND');
@@ -158,7 +162,11 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
       balanceAfter = updatedOrg.creditBalance;
     } catch (err) {
       if (!balanceUpdated) {
-        await CreditLedgerModel.deleteOne({ idempotencyKey: input.idempotencyKey, status: 'pending' });
+        await CreditLedgerModel.deleteOne({
+          idempotencyKey: input.idempotencyKey,
+          organizationId: input.organizationId,
+          status: 'pending',
+        });
         throw err;
       }
     }

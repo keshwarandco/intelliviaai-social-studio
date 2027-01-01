@@ -931,4 +931,25 @@ describe('api.intelliviaai.com 32-route bridge & db.json migration', () => {
     const savedLead = await store.findById(memWsId, 'leads', 'L-dup');
     expect(savedLead?.contact).toBe('Latest Copy');
   });
+
+  it('awaits 429 rate-limit reply cleanly on POST /api/chat without Fastify v5 reply race', async () => {
+    const app = await buildLegacyTestApp({ rateLimitMax: 1 });
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/chat',
+      headers: { origin: 'https://intelliviaai.com' },
+      payload: { messages: [{ role: 'user', content: 'Hello' }] },
+    });
+    expect(first.statusCode).toBe(200);
+
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/chat',
+      headers: { origin: 'https://intelliviaai.com' },
+      payload: { messages: [{ role: 'user', content: 'Rate limited' }] },
+    });
+    expect(second.statusCode).toBe(429);
+    expect(second.json()).toEqual({ error: 'Too many requests' });
+    await app.close();
+  });
 });

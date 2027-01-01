@@ -73,7 +73,7 @@ export function buildIndiaGstInvoiceSummary(
     throw new BillingError(400, 'Invalid GST supplier state code', 'INVALID_SUPPLIER_STATE');
   }
 
-  const gstAmountPaise = Math.round(amountInrPaise * INDIA_GST_RATE);
+  const gstAmountPaise = Math.round((amountInrPaise * INDIA_GST_PERCENT) / 100);
   const totalPaise = amountInrPaise + gstAmountPaise;
 
   const isIntraState =

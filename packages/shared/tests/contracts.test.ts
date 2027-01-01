@@ -349,4 +349,28 @@ describe('@intellivia/shared contracts', () => {
       })
     ).toThrow();
   });
+
+  it('normalizes lowercase GSTIN, encodes template tokens, and guards roleHasPermission against prototype keys', () => {
+    const checkout = CheckoutSessionInputSchema.parse({
+      organizationId: 'org-1',
+      country: 'IN',
+      planCode: 'growth',
+      gstin: '  27abcde1234f1z5  ',
+    });
+    expect(checkout.gstin).toBe('27ABCDE1234F1Z5');
+
+    const rendered = substituteTemplateVariables(
+      'Intake: {{intake_form_link}} | Onboarding: {{onboarding_form_link}}',
+      {
+        intakeToken: 'tok/a?b=1&c=2',
+        onboardingToken: 'onb space+token',
+      }
+    );
+    expect(rendered).toContain('/intake/tok%2Fa%3Fb%3D1%26c%3D2');
+    expect(rendered).toContain('/onboarding/onb%20space%2Btoken');
+
+    expect(roleHasPermission('toString' as never, 'social:draft')).toBe(false);
+    expect(roleHasPermission('__proto__' as never, 'social:draft')).toBe(false);
+    expect(roleHasPermission('constructor' as never, 'social:draft')).toBe(false);
+  });
 });

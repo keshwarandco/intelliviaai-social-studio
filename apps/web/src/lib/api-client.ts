@@ -63,12 +63,12 @@ export class IntelliviaApiClient extends ApiHttpTransport {
     this.setSession(null, null);
   }
 
-  listWorkspaces(): Promise<{ workspaces: WorkspaceSummary[] }> {
-    return this.request('/api/v1/workspaces', { skipWorkspaceHeader: true });
+  listWorkspaces(options?: { signal?: AbortSignal }): Promise<{ workspaces: WorkspaceSummary[] }> {
+    return this.request('/api/v1/workspaces', { skipWorkspaceHeader: true, signal: options?.signal });
   }
 
-  getBrandKit(): Promise<{ brandKit: BrandKitRecord | null }> {
-    return this.request('/api/v1/brand-kit');
+  getBrandKit(options?: { signal?: AbortSignal }): Promise<{ brandKit: BrandKitRecord | null }> {
+    return this.request('/api/v1/brand-kit', { signal: options?.signal });
   }
 
   upsertBrandKit(input: Partial<BrandKitInput>): Promise<{ brandKit: BrandKitRecord }> {
@@ -90,9 +90,12 @@ export class IntelliviaApiClient extends ApiHttpTransport {
     });
   }
 
-  listSubjects(subjectType?: string): Promise<{ subjects: MarketingSubjectRecord[] }> {
+  listSubjects(
+    subjectType?: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<{ subjects: MarketingSubjectRecord[] }> {
     const query = subjectType ? `?subjectType=${encodeURIComponent(subjectType)}` : '';
-    return this.request(`/api/v1/subjects${query}`);
+    return this.request(`/api/v1/subjects${query}`, { signal: options?.signal });
   }
 
   createSubject(input: MarketingSubjectInput): Promise<{ subject: MarketingSubjectRecord }> {
@@ -102,7 +105,7 @@ export class IntelliviaApiClient extends ApiHttpTransport {
     });
   }
 
-  deleteSubject(id: string): Promise<{ deleted: boolean }> {
+  deleteSubject(id: string): Promise<{ ok: true; id: string }> {
     return this.request(`/api/v1/subjects/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
@@ -146,8 +149,8 @@ export class IntelliviaApiClient extends ApiHttpTransport {
     });
   }
 
-  listPosts(): Promise<{ posts: SocialPostRecord[] }> {
-    return this.request('/api/v1/social/posts');
+  listPosts(options?: { signal?: AbortSignal }): Promise<{ posts: SocialPostRecord[] }> {
+    return this.request('/api/v1/social/posts', { signal: options?.signal });
   }
 
   createPost(input: SocialPostCreateInput): Promise<{ post: SocialPostRecord }> {
@@ -178,8 +181,8 @@ export class IntelliviaApiClient extends ApiHttpTransport {
     });
   }
 
-  listIntegrations(): Promise<{ integrations: IntegrationRecord[] }> {
-    return this.request('/api/v1/integrations');
+  listIntegrations(options?: { signal?: AbortSignal }): Promise<{ integrations: IntegrationRecord[] }> {
+    return this.request('/api/v1/integrations', { signal: options?.signal });
   }
 
   createIntegration(input: {
@@ -188,6 +191,7 @@ export class IntelliviaApiClient extends ApiHttpTransport {
     accountName?: string;
     accountExternalId?: string;
     secrets?: Record<string, string>;
+    metadata?: Record<string, string>;
   }): Promise<{ integration: IntegrationRecord }> {
     return this.request('/api/v1/integrations', {
       method: 'POST',
@@ -204,8 +208,8 @@ export class IntelliviaApiClient extends ApiHttpTransport {
     });
   }
 
-  getBillingSummary(): Promise<BillingSummary> {
-    return this.request('/api/v1/billing/summary');
+  getBillingSummary(options?: { signal?: AbortSignal }): Promise<BillingSummary> {
+    return this.request('/api/v1/billing/summary', { signal: options?.signal });
   }
 
   createCheckoutSession(input: CheckoutSessionInput): Promise<CheckoutSessionRecord> {

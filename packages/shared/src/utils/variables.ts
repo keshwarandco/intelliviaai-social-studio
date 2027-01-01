@@ -51,11 +51,15 @@ export function substituteTemplateVariables(
 
   const intakeFormLink =
     context.intakeFormLink ??
-    (context.intakeToken ? `${appBaseUrl}/intake/${context.intakeToken}` : `${appBaseUrl}/intake`);
+    (context.intakeToken
+      ? `${appBaseUrl}/intake/${encodeURIComponent(context.intakeToken)}`
+      : `${appBaseUrl}/intake`);
 
   const onboardingFormLink =
     context.onboardingFormLink ??
-    (context.onboardingToken ? `${appBaseUrl}/onboarding/${context.onboardingToken}` : `${appBaseUrl}/onboarding`);
+    (context.onboardingToken
+      ? `${appBaseUrl}/onboarding/${encodeURIComponent(context.onboardingToken)}`
+      : `${appBaseUrl}/onboarding`);
 
   const replacements: Record<string, string> = {
     first_name: firstName,

@@ -418,6 +418,7 @@ describe('CreditLedger & BillingEvent Mongoose schemas and Mongo atomic store', 
       ).rejects.toBeInstanceOf(InsufficientCreditsError);
       expect(ledgerDeleteSpy).toHaveBeenCalledWith({
         idempotencyKey: 'mongo-job-insufficient',
+        organizationId: orgId,
         status: 'pending',
       });
 
