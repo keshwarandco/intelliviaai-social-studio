@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { IndustryPackIdSchema } from '../constants/industry-packs.js';
 import { SupportedCurrencySchema } from '../constants/markets.js';
+import { httpUrlSchema } from './common.js';
 
 export const SUBJECT_TYPES = [
   'product',
@@ -34,8 +35,8 @@ export const BrandKitInputSchema = z.object({
   primaryColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/, 'Hex color like #0F172A required').default('#0F172A'),
   secondaryColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
   accentColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
-  lightLogoUrl: z.string().url().optional(),
-  darkLogoUrl: z.string().url().optional(),
+  lightLogoUrl: httpUrlSchema.optional(),
+  darkLogoUrl: httpUrlSchema.optional(),
   headingFont: z.string().trim().max(80).optional(),
   bodyFont: z.string().trim().max(80).optional(),
   watermarkEnabled: z.boolean().default(false),
@@ -69,9 +70,9 @@ export const MarketingSubjectInputSchema = z.object({
   description: z.string().trim().max(4000).optional(),
   category: z.string().trim().max(120).optional(),
   pricing: SubjectPricingSchema.optional(),
-  landingUrl: z.string().url().optional(),
-  bookingUrl: z.string().url().optional(),
-  mediaAssets: z.array(z.string().url()).default([]),
+  landingUrl: httpUrlSchema.optional(),
+  bookingUrl: httpUrlSchema.optional(),
+  mediaAssets: z.array(httpUrlSchema).max(50).default([]),
   attributes: z.record(z.unknown()).default({}),
   complianceFacts: z.array(z.string().trim().min(1)).default([]),
   status: z.enum(['active', 'draft', 'archived']).default('active'),

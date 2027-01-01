@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SupportedCurrencySchema, TargetCountrySchema } from '../constants/markets.js';
+import { httpUrlSchema } from './common.js';
 
 export const PAYMENT_GATEWAYS = ['stripe', 'razorpay'] as const;
 export type PaymentGatewayType = (typeof PAYMENT_GATEWAYS)[number];
@@ -38,8 +39,8 @@ export const CheckoutSessionInputSchema = z.object({
     .regex(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/, 'Invalid GSTIN format')
     .optional(),
   vatNumber: z.string().trim().max(40).optional(),
-  successUrl: z.string().url().optional(),
-  cancelUrl: z.string().url().optional(),
+  successUrl: httpUrlSchema.optional(),
+  cancelUrl: httpUrlSchema.optional(),
 });
 export type CheckoutSessionInput = z.infer<typeof CheckoutSessionInputSchema>;
 

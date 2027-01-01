@@ -2,6 +2,7 @@ export const SHARED_PACKAGE_NAME = '@intellivia/shared';
 
 export * from './constants/markets.js';
 export * from './constants/industry-packs.js';
+export * from './schemas/common.js';
 export * from './schemas/auth.js';
 export * from './schemas/catalog.js';
 export * from './schemas/legacy-api.js';

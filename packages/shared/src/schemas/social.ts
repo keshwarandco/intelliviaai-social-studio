@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { AspectRatioSchema } from './catalog.js';
+import { httpUrlSchema } from './common.js';
 
 export const PUBLICATION_STATES = [
   'DRAFT',
@@ -58,11 +59,11 @@ export const SocialPostCreateSchema = z.object({
   title: z.string().trim().max(200).optional(),
   caption: z.string().trim().min(1).max(5000),
   hashtags: z.array(z.string().trim().min(1)).max(30).default([]),
-  mediaUrls: z.array(z.string().url()).default([]),
+  mediaUrls: z.array(httpUrlSchema).max(20).default([]),
   aspectRatio: AspectRatioSchema.default('1:1'),
   targets: z.array(SocialTargetSchema).min(1),
   subjectId: z.string().trim().min(1).optional(),
-  scheduledAt: z.string().datetime().optional(),
+  scheduledAt: z.string().datetime({ offset: true }).optional(),
   firstComment: z.string().trim().max(2200).optional(),
   isAiGenerated: z.boolean().default(false),
 });
