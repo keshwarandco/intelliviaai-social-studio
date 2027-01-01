@@ -1,47 +1,46 @@
-import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
-import { promisify } from 'node:util';
-import mongoose from 'mongoose';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   LoginSchema,
   RefreshTokenSchema,
   RegisterSchema,
   getRegulationProfile,
-  type DataRegion,
   type LoginInput,
   type RegisterInput,
-  type SupportedCurrency,
-  type TargetCountry,
-  type WorkspaceRole,
 } from '@intellivia/shared';
-import { OrganizationModel, type OrganizationStatus } from '../../models/organization.model.js';
-import { WorkspaceModel, type WorkspaceStatus } from '../../models/workspace.model.js';
-import { WorkspaceMemberModel, type WorkspaceMemberStatus } from '../../models/workspace-member.model.js';
-import { UserModel, type UserStatus } from '../../models/user.model.js';
-import { RefreshTokenModel } from '../../models/refresh-token.model.js';
+import { signAccessToken } from '../../plugins/auth-guard.js';
 import {
-  resolveMembershipFromMongo,
-  signAccessToken,
-  type WorkspaceMembershipRecord,
-} from '../../plugins/auth-guard.js';
-import { runWithSystemTenantBypass } from '../../plugins/tenant-plugin.js';
+  generateOpaqueRefreshToken,
+  hashPassword,
+  hashRefreshToken,
+  verifyDummyPassword,
+  verifyPassword,
+} from './auth.crypto.js';
+import {
+  createMongoAuthStore,
+  type AuthStore,
+  type PublicUser,
+  type RequestMeta,
+  type StoredUser,
+  type UserWorkspaceSummary,
+} from './auth.store.js';
 
-const scryptAsync = promisify(scryptCallback) as (
-  password: string,
-  salt: string | Buffer,
-  keylen: number,
-  options: { N: number; r: number; p: number; maxmem?: number }
-) => Promise<Buffer>;
-
-const SCRYPT_N = 16384;
-const SCRYPT_R = 8;
-const SCRYPT_P = 1;
-const SCRYPT_KEYLEN = 64;
-const SCRYPT_SALT_BYTES = 16;
+export { hashPassword, verifyPassword, generateOpaqueRefreshToken, hashRefreshToken };
+export { createMongoAuthStore };
+export type {
+  AuthStore,
+  PublicUser,
+  RequestMeta,
+  StoredOrganization,
+  StoredRefreshToken,
+  StoredUser,
+  StoredWorkspace,
+  StoredWorkspaceMember,
+  UserWorkspaceSummary,
+} from './auth.store.js';
 
 export const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-
-let dummyHashPromise: Promise<string> | undefined;
+const MAX_SLUG_ATTEMPTS = 3;
 
 export class AuthError extends Error {
   public readonly statusCode: number;
@@ -54,81 +53,6 @@ export class AuthError extends Error {
   }
 }
 
-export async function hashPassword(password: string): Promise<string> {
-  const salt = randomBytes(SCRYPT_SALT_BYTES).toString('hex');
-  const derived = await scryptAsync(password, salt, SCRYPT_KEYLEN, {
-    N: SCRYPT_N,
-    r: SCRYPT_R,
-    p: SCRYPT_P,
-  });
-  return `scrypt$N=${SCRYPT_N},r=${SCRYPT_R},p=${SCRYPT_P}$${salt}$${derived.toString('hex')}`;
-}
-
-export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
-  if (typeof storedHash !== 'string') {
-    return false;
-  }
-  const parts = storedHash.split('$');
-  if (parts.length !== 4 || parts[0] !== 'scrypt') {
-    return false;
-  }
-  const paramMatch = /^N=(\d+),r=(\d+),p=(\d+)$/.exec(parts[1]);
-  if (!paramMatch) {
-    return false;
-  }
-  const N = Number(paramMatch[1]);
-  const r = Number(paramMatch[2]);
-  const p = Number(paramMatch[3]);
-  const salt = parts[2];
-  const expectedHex = parts[3];
-  const isPowerOfTwo = N > 0 && (N & (N - 1)) === 0;
-  if (
-    !Number.isInteger(N) ||
-    !isPowerOfTwo ||
-    N < SCRYPT_N ||
-    N > 65536 ||
-    !Number.isInteger(r) ||
-    r < 1 ||
-    r > 16 ||
-    !Number.isInteger(p) ||
-    p < 1 ||
-    p > 4 ||
-    !salt ||
-    !expectedHex
-  ) {
-    return false;
-  }
-  if (!/^[0-9a-f]+$/i.test(expectedHex) || expectedHex.length !== SCRYPT_KEYLEN * 2) {
-    return false;
-  }
-
-  try {
-    const expectedBuffer = Buffer.from(expectedHex, 'hex');
-    const derived = await scryptAsync(password, salt, expectedBuffer.length, { N, r, p });
-    if (derived.length !== expectedBuffer.length) {
-      return false;
-    }
-    return timingSafeEqual(derived, expectedBuffer);
-  } catch {
-    return false;
-  }
-}
-
-async function getDummyHash(): Promise<string> {
-  if (!dummyHashPromise) {
-    dummyHashPromise = hashPassword(randomBytes(24).toString('base64url'));
-  }
-  return dummyHashPromise;
-}
-
-export function generateOpaqueRefreshToken(): string {
-  return randomBytes(32).toString('base64url');
-}
-
-export function hashRefreshToken(rawToken: string): string {
-  return createHash('sha256').update(rawToken).digest('hex');
-}
-
 function buildSlug(name: string, fallback: string): string {
   const base = name
     .toLowerCase()
@@ -137,138 +61,6 @@ function buildSlug(name: string, fallback: string): string {
     .slice(0, 64);
   const suffix = randomBytes(3).toString('hex');
   return `${base || fallback}-${suffix}`;
-}
-
-export interface StoredOrganization {
-  id: string;
-  name: string;
-  slug: string;
-  dataRegion: DataRegion;
-  billingCountry: TargetCountry;
-  primaryCurrency: SupportedCurrency;
-  creditBalance: number;
-  status: OrganizationStatus;
-  ownerUserId: string;
-}
-
-export interface StoredWorkspace {
-  id: string;
-  organizationId: string;
-  name: string;
-  slug: string;
-  country: TargetCountry;
-  currency: SupportedCurrency;
-  timezone: string;
-  locale: string;
-  dataRegion: DataRegion;
-  status: WorkspaceStatus;
-}
-
-export interface StoredUser {
-  id: string;
-  email: string;
-  passwordHash: string;
-  name: string;
-  defaultOrganizationId?: string;
-  defaultWorkspaceId?: string;
-  status: UserStatus;
-  lastLoginAt?: Date;
-}
-
-export interface StoredWorkspaceMember {
-  organizationId: string;
-  workspaceId: string;
-  userId: string;
-  role: WorkspaceRole;
-  status: WorkspaceMemberStatus;
-}
-
-export interface StoredRefreshToken {
-  userId: string;
-  organizationId: string;
-  workspaceId?: string;
-  tokenHash: string;
-  familyId: string;
-  expiresAt: Date;
-  revokedAt?: Date;
-  replacedByTokenHash?: string;
-  userAgent?: string;
-  ipAddress?: string;
-}
-
-export interface UserWorkspaceSummary {
-  organizationId: string;
-  workspaceId: string;
-  name: string;
-  slug: string;
-  country: TargetCountry;
-  currency: SupportedCurrency;
-  timezone: string;
-  locale: string;
-  dataRegion: DataRegion;
-  role: WorkspaceRole;
-}
-
-export interface PublicUser {
-  id: string;
-  email: string;
-  name: string;
-  defaultOrganizationId?: string;
-  defaultWorkspaceId?: string;
-  status: UserStatus;
-}
-
-export interface RequestMeta {
-  userAgent?: string;
-  ipAddress?: string;
-}
-
-export interface AuthStore {
-  findUserByEmail(email: string): Promise<StoredUser | null>;
-  findUserById(userId: string): Promise<StoredUser | null>;
-  createRegistration(data: {
-    organization: {
-      name: string;
-      slug: string;
-      dataRegion: DataRegion;
-      billingCountry: TargetCountry;
-      primaryCurrency: SupportedCurrency;
-    };
-    workspace: {
-      name: string;
-      slug: string;
-      country: TargetCountry;
-      currency: SupportedCurrency;
-      timezone: string;
-      locale: string;
-      dataRegion: DataRegion;
-    };
-    user: {
-      email: string;
-      passwordHash: string;
-      name: string;
-    };
-  }): Promise<{
-    organization: StoredOrganization;
-    workspace: StoredWorkspace;
-    user: StoredUser;
-    membership: StoredWorkspaceMember;
-  }>;
-  updateUserLastLogin(userId: string, at: Date): Promise<void>;
-  createRefreshToken(record: StoredRefreshToken): Promise<StoredRefreshToken>;
-  findRefreshTokenByHash(tokenHash: string): Promise<StoredRefreshToken | null>;
-  rotateRefreshToken(input: {
-    oldTokenHash: string;
-    newRecord: StoredRefreshToken;
-    now: Date;
-  }): Promise<StoredRefreshToken | null>;
-  revokeRefreshTokenByHash(tokenHash: string, now: Date): Promise<void>;
-  revokeRefreshTokenFamily(familyId: string, now: Date): Promise<void>;
-  listUserWorkspaces(userId: string): Promise<UserWorkspaceSummary[]>;
-  resolveMembership(input: {
-    userId: string;
-    workspaceId: string;
-  }): Promise<WorkspaceMembershipRecord | null>;
 }
 
 function sanitizeUser(user: StoredUser): PublicUser {
@@ -282,278 +74,31 @@ function sanitizeUser(user: StoredUser): PublicUser {
   };
 }
 
-function isDuplicateKeyError(err: unknown): boolean {
-  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 11000;
-}
+export type DuplicateKeyTarget = 'email' | 'slug' | 'other';
 
-export function createMongoAuthStore(): AuthStore {
-  return {
-    async findUserByEmail(email) {
-      const doc = await UserModel.findOne({ email: email.toLowerCase() }).select('+passwordHash').lean();
-      if (!doc) return null;
-      return {
-        id: doc._id.toHexString(),
-        email: doc.email,
-        passwordHash: doc.passwordHash,
-        name: doc.name,
-        defaultOrganizationId: doc.defaultOrganizationId?.toHexString(),
-        defaultWorkspaceId: doc.defaultWorkspaceId?.toHexString(),
-        status: doc.status,
-        lastLoginAt: doc.lastLoginAt,
-      };
-    },
+export function classifyDuplicateKeyError(err: unknown): DuplicateKeyTarget | null {
+  if (typeof err !== 'object' || err === null || (err as { code?: unknown }).code !== 11000) {
+    return null;
+  }
 
-    async findUserById(userId) {
-      if (!mongoose.Types.ObjectId.isValid(userId)) return null;
-      const doc = await UserModel.findById(userId).select('+passwordHash').lean();
-      if (!doc) return null;
-      return {
-        id: doc._id.toHexString(),
-        email: doc.email,
-        passwordHash: doc.passwordHash,
-        name: doc.name,
-        defaultOrganizationId: doc.defaultOrganizationId?.toHexString(),
-        defaultWorkspaceId: doc.defaultWorkspaceId?.toHexString(),
-        status: doc.status,
-        lastLoginAt: doc.lastLoginAt,
-      };
-    },
-
-    async createRegistration(data) {
-      const orgId = new mongoose.Types.ObjectId();
-      const wsId = new mongoose.Types.ObjectId();
-      const userId = new mongoose.Types.ObjectId();
-
-      try {
-        await UserModel.create({
-          _id: userId,
-          email: data.user.email.toLowerCase(),
-          passwordHash: data.user.passwordHash,
-          name: data.user.name,
-          defaultOrganizationId: orgId,
-          defaultWorkspaceId: wsId,
-          status: 'active',
-        });
-
-        await OrganizationModel.create({
-          _id: orgId,
-          name: data.organization.name,
-          slug: data.organization.slug,
-          dataRegion: data.organization.dataRegion,
-          billingCountry: data.organization.billingCountry,
-          primaryCurrency: data.organization.primaryCurrency,
-          creditBalance: 0,
-          status: 'active',
-          ownerUserId: userId,
-        });
-
-        await WorkspaceModel.create({
-          _id: wsId,
-          organizationId: orgId,
-          name: data.workspace.name,
-          slug: data.workspace.slug,
-          country: data.workspace.country,
-          currency: data.workspace.currency,
-          timezone: data.workspace.timezone,
-          locale: data.workspace.locale,
-          dataRegion: data.workspace.dataRegion,
-          isFlagship: false,
-          status: 'active',
-        });
-
-        await WorkspaceMemberModel.create({
-          organizationId: orgId,
-          workspaceId: wsId,
-          userId,
-          role: 'ORG_OWNER',
-          status: 'active',
-          acceptedAt: new Date(),
-        });
-      } catch (err) {
-        await Promise.allSettled([
-          WorkspaceMemberModel.deleteMany({ workspaceId: wsId, userId }),
-          WorkspaceModel.deleteOne({ _id: wsId }),
-          OrganizationModel.deleteOne({ _id: orgId }),
-          UserModel.deleteOne({ _id: userId }),
-        ]);
-        throw err;
-      }
-
-      return {
-        organization: {
-          id: orgId.toHexString(),
-          name: data.organization.name,
-          slug: data.organization.slug,
-          dataRegion: data.organization.dataRegion,
-          billingCountry: data.organization.billingCountry,
-          primaryCurrency: data.organization.primaryCurrency,
-          creditBalance: 0,
-          status: 'active',
-          ownerUserId: userId.toHexString(),
-        },
-        workspace: {
-          id: wsId.toHexString(),
-          organizationId: orgId.toHexString(),
-          name: data.workspace.name,
-          slug: data.workspace.slug,
-          country: data.workspace.country,
-          currency: data.workspace.currency,
-          timezone: data.workspace.timezone,
-          locale: data.workspace.locale,
-          dataRegion: data.workspace.dataRegion,
-          status: 'active',
-        },
-        user: {
-          id: userId.toHexString(),
-          email: data.user.email.toLowerCase(),
-          passwordHash: data.user.passwordHash,
-          name: data.user.name,
-          defaultOrganizationId: orgId.toHexString(),
-          defaultWorkspaceId: wsId.toHexString(),
-          status: 'active',
-        },
-        membership: {
-          organizationId: orgId.toHexString(),
-          workspaceId: wsId.toHexString(),
-          userId: userId.toHexString(),
-          role: 'ORG_OWNER',
-          status: 'active',
-        },
-      };
-    },
-
-    async updateUserLastLogin(userId, at) {
-      await UserModel.updateOne({ _id: userId }, { $set: { lastLoginAt: at } });
-    },
-
-    async createRefreshToken(record) {
-      await RefreshTokenModel.create({
-        userId: new mongoose.Types.ObjectId(record.userId),
-        organizationId: new mongoose.Types.ObjectId(record.organizationId),
-        workspaceId: record.workspaceId ? new mongoose.Types.ObjectId(record.workspaceId) : undefined,
-        tokenHash: record.tokenHash,
-        familyId: record.familyId,
-        expiresAt: record.expiresAt,
-        revokedAt: record.revokedAt,
-        replacedByTokenHash: record.replacedByTokenHash,
-        userAgent: record.userAgent,
-        ipAddress: record.ipAddress,
-      });
-      return { ...record };
-    },
-
-    async findRefreshTokenByHash(tokenHash) {
-      const doc = await RefreshTokenModel.findOne({ tokenHash }).lean();
-      if (!doc) return null;
-      return {
-        userId: doc.userId.toHexString(),
-        organizationId: doc.organizationId.toHexString(),
-        workspaceId: doc.workspaceId?.toHexString(),
-        tokenHash: doc.tokenHash,
-        familyId: doc.familyId,
-        expiresAt: doc.expiresAt,
-        revokedAt: doc.revokedAt,
-        replacedByTokenHash: doc.replacedByTokenHash,
-        userAgent: doc.userAgent,
-        ipAddress: doc.ipAddress,
-      };
-    },
-
-    async rotateRefreshToken({ oldTokenHash, newRecord, now }) {
-      const updated = await RefreshTokenModel.findOneAndUpdate(
-        {
-          tokenHash: oldTokenHash,
-          revokedAt: null,
-          expiresAt: { $gt: now },
-        },
-        {
-          $set: {
-            revokedAt: now,
-            replacedByTokenHash: newRecord.tokenHash,
-          },
-        },
-        { returnDocument: 'before' }
-      ).lean();
-
-      if (!updated) {
-        return null;
-      }
-
-      await RefreshTokenModel.create({
-        userId: new mongoose.Types.ObjectId(newRecord.userId),
-        organizationId: new mongoose.Types.ObjectId(newRecord.organizationId),
-        workspaceId: newRecord.workspaceId ? new mongoose.Types.ObjectId(newRecord.workspaceId) : undefined,
-        tokenHash: newRecord.tokenHash,
-        familyId: newRecord.familyId,
-        expiresAt: newRecord.expiresAt,
-        userAgent: newRecord.userAgent,
-        ipAddress: newRecord.ipAddress,
-      });
-
-      return { ...newRecord };
-    },
-
-    async revokeRefreshTokenByHash(tokenHash, now) {
-      await RefreshTokenModel.updateOne(
-        { tokenHash, revokedAt: null },
-        { $set: { revokedAt: now } }
-      );
-    },
-
-    async revokeRefreshTokenFamily(familyId, now) {
-      await RefreshTokenModel.updateMany(
-        { familyId, revokedAt: null },
-        { $set: { revokedAt: now } }
-      );
-    },
-
-    async listUserWorkspaces(userId) {
-      if (!mongoose.Types.ObjectId.isValid(userId)) {
-        return [];
-      }
-      const userObjectId = new mongoose.Types.ObjectId(userId);
-      const memberships = await runWithSystemTenantBypass('auth:list-user-workspaces', async () =>
-        WorkspaceMemberModel.find({ userId: userObjectId, status: 'active' }).lean()
-      );
-      if (memberships.length === 0) {
-        return [];
-      }
-
-      const workspaceIds = memberships.map((m) => m.workspaceId);
-      const orgIds = memberships.map((m) => m.organizationId);
-
-      const [workspaces, organizations] = await Promise.all([
-        WorkspaceModel.find({ _id: { $in: workspaceIds }, status: 'active' }).lean(),
-        OrganizationModel.find({ _id: { $in: orgIds }, status: 'active' }).lean(),
-      ]);
-
-      const wsMap = new Map(workspaces.map((ws) => [ws._id.toHexString(), ws]));
-      const orgMap = new Map(organizations.map((org) => [org._id.toHexString(), org]));
-
-      const results: UserWorkspaceSummary[] = [];
-      for (const member of memberships) {
-        const ws = wsMap.get(member.workspaceId.toHexString());
-        const org = ws ? orgMap.get(ws.organizationId.toHexString()) : undefined;
-        if (!ws || !org) continue;
-        results.push({
-          organizationId: org._id.toHexString(),
-          workspaceId: ws._id.toHexString(),
-          name: ws.name,
-          slug: ws.slug,
-          country: ws.country,
-          currency: ws.currency,
-          timezone: ws.timezone,
-          locale: ws.locale,
-          dataRegion: ws.dataRegion,
-          role: member.role,
-        });
-      }
-
-      return results;
-    },
-
-    resolveMembership: resolveMembershipFromMongo,
+  const record = err as {
+    keyPattern?: Record<string, unknown>;
+    keyValue?: Record<string, unknown>;
+    message?: unknown;
   };
+
+  const keys = [
+    ...(record.keyPattern && typeof record.keyPattern === 'object' ? Object.keys(record.keyPattern) : []),
+    ...(record.keyValue && typeof record.keyValue === 'object' ? Object.keys(record.keyValue) : []),
+  ];
+
+  if (keys.includes('email')) return 'email';
+  if (keys.includes('slug')) return 'slug';
+
+  const message = typeof record.message === 'string' ? record.message : '';
+  if (/\bemail\b/i.test(message)) return 'email';
+  if (/\bslug\b/i.test(message)) return 'slug';
+  return 'other';
 }
 
 export interface AuthServiceOptions {
@@ -603,11 +148,7 @@ export class AuthService {
       ipAddress: meta?.ipAddress?.slice(0, 128),
     });
 
-    return {
-      accessToken,
-      refreshToken,
-      expiresInSeconds: ACCESS_TOKEN_TTL_SECONDS,
-    };
+    return { accessToken, refreshToken, expiresInSeconds: ACCESS_TOKEN_TTL_SECONDS };
   }
 
   async register(input: RegisterInput, meta?: RequestMeta) {
@@ -622,36 +163,53 @@ export class AuthService {
     const wsName = parsed.workspaceName ?? `${orgName} Studio`;
     const passwordHash = await hashPassword(parsed.password);
 
-    let created: Awaited<ReturnType<AuthStore['createRegistration']>>;
-    try {
-      created = await this.store.createRegistration({
-        organization: {
-          name: orgName,
-          slug: buildSlug(orgName, 'org'),
-          dataRegion: profile.dataRegion,
-          billingCountry: parsed.country,
-          primaryCurrency: profile.currency,
-        },
-        workspace: {
-          name: wsName,
-          slug: buildSlug(wsName, 'workspace'),
-          country: parsed.country,
-          currency: profile.currency,
-          timezone: profile.defaultTimezone,
-          locale: profile.defaultLocale,
-          dataRegion: profile.dataRegion,
-        },
-        user: {
-          email: parsed.email,
-          passwordHash,
-          name: parsed.name,
-        },
-      });
-    } catch (err) {
-      if (isDuplicateKeyError(err)) {
-        throw new AuthError(409, 'Email is already registered');
+    let created: Awaited<ReturnType<AuthStore['createRegistration']>> | undefined;
+    for (let attempt = 1; attempt <= MAX_SLUG_ATTEMPTS; attempt += 1) {
+      try {
+        created = await this.store.createRegistration({
+          organization: {
+            name: orgName,
+            slug: buildSlug(orgName, 'org'),
+            dataRegion: profile.dataRegion,
+            billingCountry: parsed.country,
+            primaryCurrency: profile.currency,
+          },
+          workspace: {
+            name: wsName,
+            slug: buildSlug(wsName, 'workspace'),
+            country: parsed.country,
+            currency: profile.currency,
+            timezone: profile.defaultTimezone,
+            locale: profile.defaultLocale,
+            dataRegion: profile.dataRegion,
+          },
+          user: {
+            email: parsed.email,
+            passwordHash,
+            name: parsed.name,
+          },
+        });
+        break;
+      } catch (err) {
+        const target = classifyDuplicateKeyError(err);
+        if (target === 'email') {
+          throw new AuthError(409, 'Email is already registered');
+        }
+        if (target === 'slug') {
+          if (attempt < MAX_SLUG_ATTEMPTS) {
+            continue;
+          }
+          throw new AuthError(409, 'Unable to allocate unique organization or workspace slug, please retry');
+        }
+        if (target === 'other') {
+          throw new AuthError(409, 'Account creation conflict');
+        }
+        throw err;
       }
-      throw err;
+    }
+
+    if (!created) {
+      throw new AuthError(409, 'Unable to allocate unique organization or workspace slug, please retry');
     }
 
     const tokens = await this.issueSessionTokens(
@@ -675,8 +233,7 @@ export class AuthService {
     const user = await this.store.findUserByEmail(parsed.email);
 
     if (!user) {
-      const dummyHash = await getDummyHash();
-      await verifyPassword(parsed.password, dummyHash);
+      await verifyDummyPassword(parsed.password);
       throw new AuthError(401, 'Invalid email or password');
     }
 
@@ -707,11 +264,7 @@ export class AuthService {
       meta
     );
 
-    return {
-      ...tokens,
-      user: sanitizeUser(user),
-      workspace: activeWorkspace,
-    };
+    return { ...tokens, user: sanitizeUser(user), workspace: activeWorkspace };
   }
 
   async refresh(rawRefreshToken: string, meta?: RequestMeta) {
@@ -759,20 +312,18 @@ export class AuthService {
     }
 
     const newRefreshToken = generateOpaqueRefreshToken();
-    const newRecord: StoredRefreshToken = {
-      userId: existing.userId,
-      organizationId: existing.organizationId,
-      workspaceId: existing.workspaceId,
-      tokenHash: hashRefreshToken(newRefreshToken),
-      familyId: existing.familyId,
-      expiresAt: new Date(now.getTime() + REFRESH_TOKEN_TTL_MS),
-      userAgent: meta?.userAgent?.slice(0, 512),
-      ipAddress: meta?.ipAddress?.slice(0, 128),
-    };
-
     const rotated = await this.store.rotateRefreshToken({
       oldTokenHash,
-      newRecord,
+      newRecord: {
+        userId: existing.userId,
+        organizationId: existing.organizationId,
+        workspaceId: existing.workspaceId,
+        tokenHash: hashRefreshToken(newRefreshToken),
+        familyId: existing.familyId,
+        expiresAt: new Date(now.getTime() + REFRESH_TOKEN_TTL_MS),
+        userAgent: meta?.userAgent?.slice(0, 512),
+        ipAddress: meta?.ipAddress?.slice(0, 128),
+      },
       now,
     });
 
@@ -791,11 +342,7 @@ export class AuthService {
       this.jwtSecret
     );
 
-    return {
-      accessToken,
-      refreshToken: newRefreshToken,
-      expiresInSeconds: ACCESS_TOKEN_TTL_SECONDS,
-    };
+    return { accessToken, refreshToken: newRefreshToken, expiresInSeconds: ACCESS_TOKEN_TTL_SECONDS };
   }
 
   async logout(rawRefreshToken?: string, authenticatedUserId?: string): Promise<{ ok: true }> {

@@ -50,9 +50,17 @@ declare module 'fastify' {
   }
 }
 
+export class AuthConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthConfigError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
 function getSigningKey(jwtSecret: string): Uint8Array {
   if (!jwtSecret || jwtSecret.length < 32) {
-    throw new Error('JWT_SECRET must be at least 32 characters');
+    throw new AuthConfigError('JWT_SECRET must be at least 32 characters');
   }
   return new TextEncoder().encode(jwtSecret);
 }
@@ -85,11 +93,7 @@ export async function signAccessToken(
     .sign(key);
 }
 
-/**
- * Strictly verifies an HS256 access JWT and validates required claims.
- */
-export async function verifyAccessToken(token: string, jwtSecret: string): Promise<AuthTokenPayload> {
-  const key = getSigningKey(jwtSecret);
+async function verifyAccessTokenWithKey(token: string, key: Uint8Array): Promise<AuthTokenPayload> {
   const { payload } = await jwtVerify(token, key, { algorithms: ['HS256'] });
 
   if (payload.typ !== 'access') {
@@ -108,6 +112,14 @@ export async function verifyAccessToken(token: string, jwtSecret: string): Promi
     defaultWorkspaceId: typeof payload.wsId === 'string' && payload.wsId.length > 0 ? payload.wsId : undefined,
     email: typeof payload.email === 'string' ? payload.email : undefined,
   };
+}
+
+/**
+ * Strictly verifies an HS256 access JWT and validates required claims.
+ */
+export async function verifyAccessToken(token: string, jwtSecret: string): Promise<AuthTokenPayload> {
+  const key = getSigningKey(jwtSecret);
+  return verifyAccessTokenWithKey(token, key);
 }
 
 /**
@@ -158,6 +170,7 @@ export async function resolveMembershipFromMongo(input: {
 }
 
 export function configureAuthGuard(app: FastifyInstance, deps: AuthGuardDeps): void {
+  getSigningKey(deps.jwtSecret);
   app.decorate('authGuardDeps', deps);
 }
 
@@ -176,13 +189,21 @@ async function authenticateBearer(
   reply: FastifyReply,
   jwtSecret: string
 ): Promise<AuthTokenPayload | null> {
+  let key: Uint8Array;
+  try {
+    key = getSigningKey(jwtSecret);
+  } catch {
+    await reply.code(500).send({ error: 'Auth guard is misconfigured' });
+    return null;
+  }
+
   const token = extractBearerToken(request);
   if (!token) {
     await reply.code(401).send({ error: 'Authentication required' });
     return null;
   }
   try {
-    const payload = await verifyAccessToken(token, jwtSecret);
+    const payload = await verifyAccessTokenWithKey(token, key);
     request.authUser = payload;
     return payload;
   } catch {
@@ -195,6 +216,9 @@ async function authenticateBearer(
  * Verifies a Bearer access JWT without requiring a workspace header (e.g. GET /api/v1/workspaces).
  */
 export function requireAuth(jwtSecretOverride?: string): preHandlerHookHandler {
+  if (jwtSecretOverride !== undefined) {
+    getSigningKey(jwtSecretOverride);
+  }
   return async (request, reply) => {
     const jwtSecret = jwtSecretOverride ?? request.server.authGuardDeps?.jwtSecret;
     if (!jwtSecret) {
@@ -233,6 +257,7 @@ function resolveRequestedWorkspaceId(
  * Creates a fail-closed workspace auth preHandler bound to explicit dependencies.
  */
 export function createRequireWorkspaceAuth(deps: AuthGuardDeps) {
+  getSigningKey(deps.jwtSecret);
   const resolveMembership = deps.resolveMembership ?? resolveMembershipFromMongo;
 
   return function requireScopedWorkspaceAuth(permissions?: Permission[]): preHandlerHookHandler {
@@ -291,6 +316,10 @@ export function requireWorkspaceAuth(permissions?: Permission[]): preHandlerHook
     const deps = request.server.authGuardDeps;
     if (!deps) {
       await reply.code(500).send({ error: 'Auth guard is not configured' });
+      return;
+    }
+    if (!deps.jwtSecret || deps.jwtSecret.length < 32) {
+      await reply.code(500).send({ error: 'Auth guard is misconfigured' });
       return;
     }
     const handler = createRequireWorkspaceAuth(deps)(permissions);

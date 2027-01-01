@@ -22,14 +22,19 @@ export const CONSENT_TYPES = [
 ] as const;
 export type ConsentType = (typeof CONSENT_TYPES)[number];
 
-export const CONSENT_MODELS: readonly ConsentModelType[] = [
+export const CONSENT_MODELS = [
   'GDPR',
   'CCPA',
   'CASL',
   'APPs',
   'NZ_PRIVACY',
   'DPDP',
-] as const;
+] as const satisfies readonly ConsentModelType[];
+type _AssertConsentModelsExhaustive = Exclude<ConsentModelType, (typeof CONSENT_MODELS)[number]> extends never
+  ? true
+  : never;
+const _consentModelsParityCheck: _AssertConsentModelsExhaustive = true;
+void _consentModelsParityCheck;
 
 export interface ConsentRecordDoc {
   workspaceId: Types.ObjectId;

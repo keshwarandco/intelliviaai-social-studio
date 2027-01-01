@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import mongoose, { type Aggregate, type PipelineStage, type Query, type Schema } from 'mongoose';
+import mongoose, { type Aggregate, type Model, type PipelineStage, type Query, type Schema } from 'mongoose';
 
 const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
 
@@ -23,6 +23,8 @@ const SCOPED_QUERY_OPERATIONS = [
   'replaceOne',
   'distinct',
 ] as const;
+
+const FORBIDDEN_CROSS_COLLECTION_STAGES = new Set(['$lookup', '$unionWith', '$graphLookup']);
 
 export class MissingTenantScopeError extends Error {
   public readonly code = 'MISSING_TENANT_SCOPE';
@@ -124,6 +126,30 @@ function hasValidWorkspaceIdInFilter(filter: unknown): boolean {
   return false;
 }
 
+function assertNoForbiddenStages(stages: unknown[], modelName: string): void {
+  for (const stage of stages) {
+    if (!isPlainObject(stage)) {
+      continue;
+    }
+    for (const stageKey of Object.keys(stage)) {
+      if (FORBIDDEN_CROSS_COLLECTION_STAGES.has(stageKey)) {
+        throw new MissingTenantScopeError(
+          modelName,
+          'aggregate',
+          `${stageKey} is forbidden outside runWithSystemTenantBypass`
+        );
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(stage, '$facet') && isPlainObject(stage.$facet)) {
+      for (const branch of Object.values(stage.$facet)) {
+        if (Array.isArray(branch)) {
+          assertNoForbiddenStages(branch, modelName);
+        }
+      }
+    }
+  }
+}
+
 export function assertTenantFilter(filter: unknown, modelName: string, operation: string): void {
   if (isSystemTenantBypassActive()) {
     return;
@@ -147,14 +173,72 @@ export function assertTenantAggregatePipeline(pipeline: unknown, modelName: stri
   if (!hasValidWorkspaceIdInFilter(firstStage.$match)) {
     throw new MissingTenantScopeError(modelName, 'aggregate', 'first $match stage must filter by valid workspaceId');
   }
+  assertNoForbiddenStages(pipeline, modelName);
+}
+
+export function assertTenantBulkWriteOps(ops: unknown, modelName: string): void {
+  if (isSystemTenantBypassActive()) {
+    return;
+  }
+  if (!Array.isArray(ops) || ops.length === 0) {
+    throw new MissingTenantScopeError(modelName, 'bulkWrite', 'bulkWrite operations must be scoped by workspaceId');
+  }
+
+  for (const op of ops) {
+    if (!isPlainObject(op)) {
+      throw new MissingTenantScopeError(modelName, 'bulkWrite', 'invalid bulkWrite operation');
+    }
+    const keys = Object.keys(op);
+    if (keys.length !== 1) {
+      throw new MissingTenantScopeError(modelName, 'bulkWrite', 'invalid bulkWrite operation shape');
+    }
+    const opType = keys[0];
+    const payload = op[opType];
+    if (!isPlainObject(payload)) {
+      throw new MissingTenantScopeError(modelName, 'bulkWrite', `invalid ${opType} payload`);
+    }
+
+    if (opType === 'insertOne') {
+      const doc = payload.document;
+      if (!isPlainObject(doc) || !isValidObjectIdValue(doc.workspaceId)) {
+        throw new MissingTenantScopeError(modelName, 'bulkWrite', 'insertOne document requires valid workspaceId');
+      }
+      continue;
+    }
+
+    if (
+      opType === 'updateOne' ||
+      opType === 'updateMany' ||
+      opType === 'deleteOne' ||
+      opType === 'deleteMany' ||
+      opType === 'replaceOne'
+    ) {
+      if (!hasValidWorkspaceIdInFilter(payload.filter)) {
+        throw new MissingTenantScopeError(modelName, 'bulkWrite', `${opType} filter requires valid workspaceId`);
+      }
+      if (opType === 'replaceOne') {
+        const replacement = payload.replacement;
+        if (!isPlainObject(replacement) || !isValidObjectIdValue(replacement.workspaceId)) {
+          throw new MissingTenantScopeError(
+            modelName,
+            'bulkWrite',
+            'replaceOne replacement requires valid workspaceId'
+          );
+        }
+      }
+      continue;
+    }
+
+    throw new MissingTenantScopeError(modelName, 'bulkWrite', `unsupported bulkWrite operation: ${opType}`);
+  }
 }
 
 /**
  * Attaches an indexed, required, immutable `workspaceId` field and fail-closed
- * query/aggregate pre-hooks to every workspace-owned Mongoose schema.
+ * query/aggregate/bulkWrite pre-hooks to every workspace-owned Mongoose schema.
  *
- * Note: Raw driver calls (`Model.collection.*`) and `$lookup` sub-pipelines bypass
- * Mongoose middleware and must never be used without explicit workspaceId scoping.
+ * Note: Raw driver calls (`Model.collection.*`) bypass Mongoose middleware and
+ * must never be used without explicit workspaceId scoping.
  */
 export function tenantPlugin(schema: Schema): void {
   if (!schema.path('workspaceId')) {
@@ -179,6 +263,27 @@ export function tenantPlugin(schema: Schema): void {
       assertTenantFilter(this.getFilter(), modelName, operation);
     });
   }
+
+  schema.pre('estimatedDocumentCount', { query: true, document: false }, function (this: Query<unknown, unknown>) {
+    if (isSystemTenantBypassActive()) {
+      return;
+    }
+    const modelName = this.model?.modelName ?? 'UnknownModel';
+    throw new MissingTenantScopeError(
+      modelName,
+      'estimatedDocumentCount',
+      'use countDocuments({ workspaceId }) instead'
+    );
+  });
+
+  schema.pre('bulkWrite', function (this: Model<unknown>, next: (err?: Error) => void, ops: unknown) {
+    try {
+      assertTenantBulkWriteOps(ops, this.modelName ?? 'UnknownModel');
+      next();
+    } catch (err) {
+      next(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
 
   schema.pre('aggregate', function (this: Aggregate<unknown[]>) {
     const modelName = this.model()?.modelName ?? 'UnknownModel';
