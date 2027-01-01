@@ -128,6 +128,13 @@ const aiMediaJobSchema = new mongoose.Schema<AiMediaJobDoc>(
 
 aiMediaJobSchema.plugin(tenantPlugin);
 aiMediaJobSchema.index({ workspaceId: 1, taskId: 1 }, { unique: true });
+aiMediaJobSchema.index(
+  { workspaceId: 1, idempotencyKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { idempotencyKey: { $type: 'string' } },
+  }
+);
 aiMediaJobSchema.index({ workspaceId: 1, createdAt: -1 });
 
 export const AiMediaJobModel: Model<AiMediaJobDoc> =

@@ -1171,6 +1171,150 @@ describe('VideoStudioService (Runway seedance2_5), Multi-Ratio Pack & Video Rout
     const parsed = new URL(pack[0].url);
     expect(parsed.searchParams.get('headline')).toHaveLength(160);
     expect(parsed.searchParams.get('subhead')).toHaveLength(240);
+
+    // BrandName > 80 chars is truncated cleanly rather than throwing ZodError
+    const longBrandPack = videoStudio.generateMultiRatioPack({
+      webBaseUrl: 'https://app.intelliviaai.com',
+      brandKit: { brandName: 'B'.repeat(160), primaryColor: '#0F172A' },
+      headline: 'Spring Sale',
+      ratios: ['1:1'],
+    });
+    expect(longBrandPack).toHaveLength(1);
+    expect(new URL(longBrandPack[0].url).searchParams.get('brandName')).toHaveLength(80);
+  });
+
+  it('replays settled idempotencyKey without duplicate Runway fetch, rejects orphaned settled key with 409, and refunds on jobStore.create failure', async () => {
+    const ledger = new CreditLedgerService(new InMemoryAtomicCreditStore({ org1: 60 }));
+    const jobStore = new InMemoryAiMediaJobStore();
+    const integrationsService: CredentialResolver = {
+      async resolveProviderCredentials() {
+        return { mode: 'platform_managed', isByok: false, secrets: { apiKey: 'rw-idem-secret' } };
+      },
+    };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'rw_idem_1', status: 'PENDING' }), { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'rw_idem_2', status: 'PENDING' }), { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'rw_missing_url', status: 'SUCCEEDED', output: [] }), { status: 200 })
+      );
+
+    const videoStudio = new VideoStudioService({
+      integrationsService,
+      creditLedgerService: ledger,
+      jobStore,
+      fetchImpl: fetchMock,
+    });
+
+    // 1. First call with idempotencyKey creates job and charges 15 credits
+    const first = await videoStudio.generateVideo({
+      workspaceId: 'ws-1',
+      organizationId: 'org1',
+      userId: 'u1',
+      imageUrl: 'https://cdn.example.com/a.png',
+      prompt: 'Animate',
+      durationSec: 5,
+      ratio: '9:16',
+      idempotencyKey: 'vid-idem-key-1',
+    });
+    expect(first.taskId).toBe('rw_idem_1');
+    expect(first.creditsUsed).toBe(15);
+    expect(await ledger.getBalance('org1')).toBe(45);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 2. Replay with same idempotencyKey returns existing job without calling Runway again
+    const replay = await videoStudio.generateVideo({
+      workspaceId: 'ws-1',
+      organizationId: 'org1',
+      userId: 'u1',
+      imageUrl: 'https://cdn.example.com/a.png',
+      prompt: 'Animate',
+      durationSec: 5,
+      ratio: '9:16',
+      idempotencyKey: 'vid-idem-key-1',
+    });
+    expect(replay).toEqual(first);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await ledger.getBalance('org1')).toBe(45);
+
+    // 3. Settled credit reservation with no saved AiMediaJob throws 409 IDEMPOTENCY_CONFLICT
+    await ledger.reserveCredits({
+      organizationId: 'org1',
+      workspaceId: 'ws-1',
+      idempotencyKey: 'vid-orphan-settled',
+      amount: 15,
+      category: 'ai_video',
+      byokBypass: false,
+    });
+    await ledger.settleReservation('vid-orphan-settled', 'org1');
+    expect(await ledger.getBalance('org1')).toBe(30);
+
+    await expect(
+      videoStudio.generateVideo({
+        workspaceId: 'ws-1',
+        organizationId: 'org1',
+        userId: 'u1',
+        imageUrl: 'https://cdn.example.com/a.png',
+        prompt: 'Orphan',
+        durationSec: 5,
+        ratio: '9:16',
+        idempotencyKey: 'vid-orphan-settled',
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'IDEMPOTENCY_CONFLICT' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 4. jobStore.create failure occurs BEFORE settleReservation -> reservation is refunded cleanly
+    const failingJobStore = new InMemoryAiMediaJobStore();
+    vi.spyOn(failingJobStore, 'create').mockRejectedValueOnce(new Error('Mongo write timeout'));
+    const videoStudioWithFailingStore = new VideoStudioService({
+      integrationsService,
+      creditLedgerService: ledger,
+      jobStore: failingJobStore,
+      fetchImpl: fetchMock,
+    });
+    await expect(
+      videoStudioWithFailingStore.generateVideo({
+        workspaceId: 'ws-1',
+        organizationId: 'org1',
+        userId: 'u1',
+        imageUrl: 'https://cdn.example.com/b.png',
+        prompt: 'Store fails',
+        durationSec: 5,
+        ratio: '9:16',
+        idempotencyKey: 'vid-store-fail-1',
+      })
+    ).rejects.toMatchObject({ statusCode: 502 });
+    expect(await ledger.getBalance('org1')).toBe(30);
+
+    // 5. Runway SUCCEEDED without output videoUrl persists/returns failed
+    await failingJobStore.create({
+      workspaceId: 'ws-1',
+      organizationId: 'org1',
+      taskId: 'rw_missing_url',
+      provider: 'runway',
+      model: 'seedance2_5',
+      status: 'processing',
+      imageUrl: 'https://cdn.example.com/c.png',
+      ratio: '9:16',
+      durationSec: 5,
+      costCredits: 15,
+      byokBypass: false,
+      isAiGenerated: true,
+    });
+    const noUrlStatus = await videoStudioWithFailingStore.getVideoStatus({
+      workspaceId: 'ws-1',
+      taskId: 'rw_missing_url',
+    });
+    expect(noUrlStatus).toEqual({
+      taskId: 'rw_missing_url',
+      status: 'failed',
+      errorMessage: 'Runway task succeeded without output videoUrl',
+    });
+    const cachedNoUrl = await failingJobStore.findByTaskId('ws-1', 'rw_missing_url');
+    expect(cachedNoUrl?.status).toBe('failed');
   });
 
   it('serves POST /api/v1/ai/video, GET /api/v1/ai/video/:taskId, and POST /api/v1/ai/creative-pack', async () => {

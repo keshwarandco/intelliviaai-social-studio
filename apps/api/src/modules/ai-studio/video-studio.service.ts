@@ -50,7 +50,7 @@ export interface GenerateVideoInput {
 
 export interface GenerateVideoResult {
   taskId: string;
-  status: 'queued' | 'processing';
+  status: AiMediaJobStatus;
   provider: 'runway';
   model: typeof RUNWAY_MODEL;
   isAiGenerated: true;
@@ -116,6 +116,26 @@ function extractRunwayVideoUrl(payload: Record<string, unknown>): string | undef
   return typeof artifactUrl === 'string' && artifactUrl.trim() ? artifactUrl.trim() : undefined;
 }
 
+function toGenerateVideoResult(job: {
+  taskId: string;
+  status: AiMediaJobStatus;
+  provider: 'runway';
+  model: typeof RUNWAY_MODEL;
+  isAiGenerated: true;
+  byokBypass: boolean;
+  costCredits: number;
+}): GenerateVideoResult {
+  return {
+    taskId: job.taskId,
+    status: job.status,
+    provider: job.provider,
+    model: job.model,
+    isAiGenerated: job.isAiGenerated,
+    byokBypass: job.byokBypass,
+    creditsUsed: job.costCredits,
+  };
+}
+
 async function fetchRunwayTaskJson(
   fetchImpl: typeof fetch,
   url: string,
@@ -178,9 +198,13 @@ export class VideoStudioService {
     });
 
     const credits = req.durationSec === 10 ? 25 : 15;
+    if (ctx.idempotencyKey) {
+      const existing = await this.jobStore.findByIdempotencyKey(ctx.workspaceId, ctx.idempotencyKey);
+      if (existing) return toGenerateVideoResult(existing);
+    }
+
     const idempotencyKey = ctx.idempotencyKey ?? `ai-video:${randomUUID()}`;
     const creds = await this.integrationsService.resolveProviderCredentials(ctx.workspaceId, 'runway');
-
     const reservation = await reserveCreditsAllowingRefundRetry(this.creditLedgerService, {
       organizationId: ctx.organizationId,
       workspaceId: ctx.workspaceId,
@@ -190,7 +214,16 @@ export class VideoStudioService {
       byokBypass: creds.isByok,
     });
     const activeKey = reservation.idempotencyKey;
+    if (reservation.idempotentReplay) {
+      const replayJob = await this.jobStore.findByIdempotencyKey(ctx.workspaceId, activeKey);
+      if (replayJob) return toGenerateVideoResult(replayJob);
+      if (reservation.status === 'settled') {
+        throw new AiStudioError(409, 'Idempotency key already settled without a video job', 'IDEMPOTENCY_CONFLICT');
+      }
+    }
+
     let settled = reservation.status === 'settled';
+    let jobPersisted = false;
 
     try {
       const apiKey = extractProviderApiKey('runway', creds.secrets);
@@ -221,10 +254,7 @@ export class VideoStudioService {
       const initialStatus: 'queued' | 'processing' =
         normalizeRunwayStatus(data.status) === 'processing' ? 'processing' : 'queued';
 
-      await this.creditLedgerService.settleReservation(activeKey, ctx.organizationId);
-      settled = true;
-
-      await this.jobStore.create({
+      const createdJob = await this.jobStore.create({
         workspaceId: ctx.workspaceId,
         organizationId: ctx.organizationId,
         subjectId: req.subjectId,
@@ -242,25 +272,18 @@ export class VideoStudioService {
         isAiGenerated: true,
         idempotencyKey: activeKey,
       });
+      jobPersisted = true;
 
-      return {
-        taskId,
-        status: initialStatus,
-        provider: 'runway',
-        model: RUNWAY_MODEL,
-        isAiGenerated: true,
-        byokBypass: creds.isByok,
-        creditsUsed: reservation.reservedAmount,
-      };
+      await this.creditLedgerService.settleReservation(activeKey, ctx.organizationId);
+      settled = true;
+
+      return toGenerateVideoResult(createdJob);
     } catch (err) {
-      const safeReason =
-        err instanceof Error ? redactApiSecrets(err.message, creds.secrets) : 'Runway video generation failed';
-      if (!settled) {
+      const safeReason = err instanceof Error ? redactApiSecrets(err.message, creds.secrets) : 'Runway video generation failed';
+      if (!settled && !jobPersisted) {
         await this.creditLedgerService.refundReservation(activeKey, safeReason, ctx.organizationId);
       }
-      if (err instanceof AiStudioError) {
-        throw new AiStudioError(err.statusCode, safeReason, err.code);
-      }
+      if (err instanceof AiStudioError) throw new AiStudioError(err.statusCode, safeReason, err.code);
       throw new AiStudioError(502, safeReason, 'RUNWAY_VIDEO_FAILED');
     }
   }
@@ -295,14 +318,22 @@ export class VideoStudioService {
       creds.secrets,
       this.timeoutMs
     );
-    const status = normalizeRunwayStatus(payload.status);
-    const videoUrl = status === 'succeeded' ? extractRunwayVideoUrl(payload) : undefined;
-    const rawError = status === 'failed'
-      ? (typeof payload.failure === 'string' && payload.failure) ||
-        (typeof payload.error === 'string' && payload.error) ||
-        (typeof payload.failureCode === 'string' && payload.failureCode) ||
-        'Runway video generation failed'
-      : undefined;
+    const parsedStatus = normalizeRunwayStatus(payload.status);
+    const extractedVideoUrl = parsedStatus === 'succeeded' ? extractRunwayVideoUrl(payload) : undefined;
+    const missingOutputError =
+      parsedStatus === 'succeeded' && !extractedVideoUrl
+        ? 'Runway task succeeded without output videoUrl'
+        : undefined;
+    const status: AiMediaJobStatus = missingOutputError ? 'failed' : parsedStatus;
+    const videoUrl = status === 'succeeded' ? extractedVideoUrl : undefined;
+    const rawError =
+      missingOutputError ??
+      (status === 'failed'
+        ? (typeof payload.failure === 'string' && payload.failure) ||
+          (typeof payload.error === 'string' && payload.error) ||
+          (typeof payload.failureCode === 'string' && payload.failureCode) ||
+          'Runway video generation failed'
+        : undefined);
     const errorMessage = rawError ? redactApiSecrets(rawError, creds.secrets) : undefined;
 
     await this.jobStore.updateByTaskId(workspaceId, taskId, {
@@ -326,6 +357,7 @@ export class VideoStudioService {
       throw new AiStudioError(400, 'headline, subjectId, or brandKit brandName is required for creative pack', 'MISSING_HEADLINE');
     }
     const subhead = (input.subhead ?? input.subject?.subtitle)?.trim().slice(0, 240).trim() || undefined;
+    const brandName = input.brandKit?.brandName?.trim().slice(0, 80).trim() || undefined;
     const primaryColor = input.brandKit?.primaryColor ?? '#0F172A';
 
     return uniqueRatios.map((format) => {
@@ -336,7 +368,7 @@ export class VideoStudioService {
         subhead,
         primaryColor,
         accentColor: input.brandKit?.accentColor,
-        brandName: input.brandKit?.brandName,
+        brandName,
         format,
       });
       return { format, url, width: dims.width, height: dims.height };

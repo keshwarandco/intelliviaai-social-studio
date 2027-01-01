@@ -39,6 +39,7 @@ export type UpdateAiMediaJobPatch = Partial<
 export interface AiMediaJobStore {
   create(input: CreateAiMediaJobInput): Promise<StoredAiMediaJob>;
   findByTaskId(workspaceId: string, taskId: string): Promise<StoredAiMediaJob | null>;
+  findByIdempotencyKey(workspaceId: string, idempotencyKey: string): Promise<StoredAiMediaJob | null>;
   updateByTaskId(
     workspaceId: string,
     taskId: string,
@@ -108,6 +109,15 @@ export class MongoAiMediaJobStore implements AiMediaJobStore {
     return doc ? mapMongoAiMediaJob(doc) : null;
   }
 
+  async findByIdempotencyKey(
+    workspaceId: string,
+    idempotencyKey: string
+  ): Promise<StoredAiMediaJob | null> {
+    if (!isValidObjectIdValue(workspaceId) || !idempotencyKey.trim()) return null;
+    const doc = await AiMediaJobModel.findOne({ workspaceId, idempotencyKey }).lean();
+    return doc ? mapMongoAiMediaJob(doc) : null;
+  }
+
   async updateByTaskId(
     workspaceId: string,
     taskId: string,
@@ -148,6 +158,18 @@ export class InMemoryAiMediaJobStore implements AiMediaJobStore {
   async findByTaskId(workspaceId: string, taskId: string): Promise<StoredAiMediaJob | null> {
     const found = this.records.get(this.key(workspaceId, taskId));
     return found ? { ...found } : null;
+  }
+
+  async findByIdempotencyKey(
+    workspaceId: string,
+    idempotencyKey: string
+  ): Promise<StoredAiMediaJob | null> {
+    for (const rec of this.records.values()) {
+      if (rec.workspaceId === workspaceId && rec.idempotencyKey === idempotencyKey) {
+        return { ...rec };
+      }
+    }
+    return null;
   }
 
   async updateByTaskId(
