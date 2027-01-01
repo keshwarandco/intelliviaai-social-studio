@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import type { Redis } from 'ioredis';
 import { parseApiEnv } from '../src/config/env';
 import { assertRedisNoEviction } from '../src/config/redis';
 
@@ -85,5 +86,23 @@ describe('runtime startup guards', () => {
   it('fails boot if Redis CONFIG GET maxmemory-policy returns an unexpected payload', async () => {
     const mockRedis = { config: vi.fn().mockResolvedValue(null) };
     await expect(assertRedisNoEviction(mockRedis)).rejects.toThrow(/maxmemory-policy/i);
+  });
+
+  it('defaults blank REDIS_DB to 2 instead of 0 and rejects out-of-range REDIS_DB', () => {
+    const baseEnv = {
+      MONGODB_URI: 'mongodb+srv://user:pass@cluster/intellivia_saas',
+      JWT_SECRET: 'x'.repeat(32),
+      VAULT_MASTER_KEY: 'a'.repeat(64),
+    };
+
+    expect(parseApiEnv({ ...baseEnv, REDIS_DB: '' }).REDIS_DB).toBe(2);
+    expect(parseApiEnv({ ...baseEnv, REDIS_DB: '   ' }).REDIS_DB).toBe(2);
+    expect(() => parseApiEnv({ ...baseEnv, REDIS_DB: '16' })).toThrow(/REDIS_DB/);
+    expect(() => parseApiEnv({ ...baseEnv, REDIS_DB: '-1' })).toThrow(/REDIS_DB/);
+  });
+
+  it('accepts a real ioredis Redis client type in assertRedisNoEviction', () => {
+    const checkAssignable = (client: Redis) => assertRedisNoEviction(client);
+    expect(typeof checkAssignable).toBe('function');
   });
 });

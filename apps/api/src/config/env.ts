@@ -14,7 +14,10 @@ const apiEnvSchema = z
         'MONGODB_URI must start with mongodb:// or mongodb+srv://'
       ),
     REDIS_URL: z.string().trim().min(1).default('redis://127.0.0.1:6379'),
-    REDIS_DB: z.coerce.number().int().min(0).max(15).default(2),
+    REDIS_DB: z.preprocess(
+      (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+      z.coerce.number().int().min(0).max(15).default(2)
+    ),
     REDIS_KEY_PREFIX: z.string().trim().min(1).default('intellivia:'),
     WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(2),
     JWT_SECRET: z

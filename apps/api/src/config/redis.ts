@@ -1,5 +1,5 @@
 export interface RedisConfigClient {
-  config: (...args: string[]) => Promise<unknown>;
+  config(subcommand: 'GET', parameter: string): Promise<unknown>;
 }
 
 function extractMaxMemoryPolicy(response: unknown): string | undefined {
