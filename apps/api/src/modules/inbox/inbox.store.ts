@@ -53,7 +53,14 @@ export interface ThreadUpdatePatch {
 export interface ListInboxThreadsFilter {
   channel?: InboxChannel;
   status?: InboxThreadStatus;
+  slaBreached?: boolean;
+  now?: Date;
   limit?: number;
+}
+
+export interface AppendInboundResult {
+  thread: StoredInboxThread;
+  deduplicated: boolean;
 }
 
 export interface ResolvedWebhookAccount {
@@ -77,6 +84,12 @@ export interface InboxStore {
     message: InboxMessageRecord,
     patch: ThreadUpdatePatch
   ): Promise<StoredInboxThread | null>;
+  appendInboundMessage(
+    workspaceId: string,
+    threadId: string,
+    message: InboxMessageRecord,
+    patch: ThreadUpdatePatch
+  ): Promise<AppendInboundResult | null>;
   updateThread(
     workspaceId: string,
     threadId: string,
@@ -146,9 +159,25 @@ function channelToIntegrationProviders(channel: InboxChannel): string[] {
 export class MongoInboxStore implements InboxStore {
   async listThreads(workspaceId: string, filter: ListInboxThreadsFilter = {}): Promise<StoredInboxThread[]> {
     if (!isValidObjectIdValue(workspaceId)) return [];
+    const now = filter.now ?? new Date();
     const query: Record<string, unknown> = { workspaceId };
     if (filter.channel) query.channel = filter.channel;
     if (filter.status) query.status = filter.status;
+    if (filter.slaBreached === true) {
+      if (filter.status && filter.status !== 'OPEN') return [];
+      query.status = 'OPEN';
+      query.lastDirection = 'inbound';
+      query.$or = [{ slaBreached: true }, { slaDueAt: { $lte: now } }];
+    } else if (filter.slaBreached === false) {
+      query.$or = [
+        { status: { $ne: 'OPEN' } },
+        { lastDirection: { $ne: 'inbound' } },
+        {
+          slaBreached: { $ne: true },
+          $or: [{ slaDueAt: { $exists: false } }, { slaDueAt: null }, { slaDueAt: { $gt: now } }],
+        },
+      ];
+    }
     const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
     const docs = await InboxThreadModel.find(query).sort({ lastMessageAt: -1 }).limit(limit).lean();
     return docs.map((d) => mapMongoThread(d as LeanInboxThread));
@@ -208,6 +237,29 @@ export class MongoInboxStore implements InboxStore {
       { new: true }
     ).lean();
     return updated ? mapMongoThread(updated as LeanInboxThread) : null;
+  }
+
+  async appendInboundMessage(
+    workspaceId: string,
+    threadId: string,
+    message: InboxMessageRecord,
+    patch: ThreadUpdatePatch
+  ): Promise<AppendInboundResult | null> {
+    if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(threadId)) return null;
+    const filter: Record<string, unknown> = { workspaceId, _id: threadId };
+    if (message.externalMessageId) {
+      filter['messages.externalMessageId'] = { $ne: message.externalMessageId };
+    }
+    const update = buildUpdatePayload(patch);
+    update.$push = { messages: message };
+    update.$inc = { unreadCount: 1 };
+
+    const updated = await InboxThreadModel.findOneAndUpdate(filter, update, { new: true }).lean();
+    if (updated) {
+      return { thread: mapMongoThread(updated as LeanInboxThread), deduplicated: false };
+    }
+    const existing = await this.findThreadById(workspaceId, threadId);
+    return existing ? { thread: existing, deduplicated: true } : null;
   }
 
   async updateThread(

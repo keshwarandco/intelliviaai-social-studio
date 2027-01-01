@@ -11,10 +11,8 @@ import {
   InboxSseHub,
   toPublicInboxThread,
 } from '../src/modules/inbox/inbox.service.js';
-import {
-  createCompositionTestDeps,
-  TEST_JWT_SECRET,
-} from './helpers/composition-deps.js';
+import { createCompositionTestDeps, TEST_JWT_SECRET } from './helpers/composition-deps.js';
+import { createInboxService } from '../src/config/server-wiring.js';
 import type { BrandKitService } from '../src/modules/catalog/brand-kit.service.js';
 import type { SubjectService } from '../src/modules/catalog/subject.service.js';
 import type { UnifiedAIService } from '../src/modules/ai-studio/unified-ai.service.js';
@@ -691,6 +689,7 @@ describe('Phase 3 Unified Omnichannel Inbox', () => {
 
     const response = await fetch(`${address}/api/v1/inbox/stream`, {
       headers: {
+        origin: 'https://app.intelliviaai.com',
         authorization: `Bearer ${ctx.tokens.agent}`,
         'x-workspace-id': ctx.workspaceId,
       },
@@ -701,6 +700,9 @@ describe('Phase 3 Unified Omnichannel Inbox', () => {
     expect(response.headers.get('content-type')).toContain('text/event-stream');
     expect(response.headers.get('cache-control')).toContain('no-cache');
     expect(response.headers.get('x-accel-buffering')).toBe('no');
+    expect(response.headers.get('access-control-allow-origin')).toBe('https://app.intelliviaai.com');
+    expect(response.headers.get('access-control-allow-credentials')).toBe('true');
+    expect(response.headers.get('vary')).toBe('Origin');
 
     const reader = response.body!.getReader();
     const decoder = new TextDecoder();
@@ -724,7 +726,9 @@ describe('Phase 3 Unified Omnichannel Inbox', () => {
     expect(ctx.sseHub.subscriberCount(ctx.workspaceId)).toBe(0);
   });
 
-  it('verifies Svix signatures and propagates honest expo_push alert statuses without simulated_success', async () => {
+  it('verifies Svix signatures with ±300s replay protection and propagates honest expo_push alert statuses', async () => {
+    const fixedNow = new Date('2027-01-02T12:00:00.000Z');
+    const nowEpoch = Math.floor(fixedNow.getTime() / 1000);
     const pushSpy = vi
       .fn()
       .mockResolvedValueOnce(undefined)
@@ -732,6 +736,7 @@ describe('Phase 3 Unified Omnichannel Inbox', () => {
     const ctx = await buildInboxTestApp({
       resendWebhookSecret: 'whsec_' + Buffer.from('svix-test-secret-32-bytes-key!!').toString('base64'),
       notifyTeamPush: pushSpy,
+      now: () => fixedNow,
     });
     appsToClose.push(() => ctx.app.close());
 
@@ -741,50 +746,299 @@ describe('Phase 3 Unified Omnichannel Inbox', () => {
       contactEmail: 'svix@customer.test',
       channel: 'email',
       externalThreadKey: 'email:svix@customer.test',
-      lastMessageAt: new Date(),
+      lastMessageAt: fixedNow,
       lastDirection: 'outbound',
       unreadCount: 0,
     });
 
-    const body = JSON.stringify({
+    const signSvix = (svixId: string, svixTs: string, rawBody: string) =>
+      createHmac('sha256', Buffer.from('svix-test-secret-32-bytes-key!!', 'utf8'))
+        .update(`${svixId}.${svixTs}.${rawBody}`, 'utf8')
+        .digest('base64');
+
+    const body1 = JSON.stringify({
       to: `reply+${thread.replyToken}@inbound.intelliviaai.com`,
       from: 'svix@customer.test',
-      textBody: 'Svix signed reply',
+      textBody: 'Svix signed reply 1',
+      messageId: 'svix-msg-1',
     });
-    const svixId = 'msg_123';
-    const svixTs = '1700000000';
-    const sig = createHmac('sha256', Buffer.from('svix-test-secret-32-bytes-key!!', 'utf8'))
-      .update(`${svixId}.${svixTs}.${body}`, 'utf8')
-      .digest('base64');
-
+    const freshTs = String(nowEpoch - 120);
     const okSvix = await ctx.app.inject({
       method: 'POST',
       url: '/api/v1/inbox/webhooks/inbound-email',
       headers: {
         'content-type': 'application/json',
-        'svix-id': svixId,
-        'svix-timestamp': svixTs,
-        'svix-signature': `v1,${sig}`,
+        'svix-id': 'msg_1',
+        'svix-timestamp': freshTs,
+        'svix-signature': `v1,${signSvix('msg_1', freshTs, body1)}`,
       },
-      payload: body,
+      payload: body1,
     });
     expect(okSvix.statusCode).toBe(200);
     expect(okSvix.json().pushAlertStatus).toBe('sent');
 
-    // Second push fails -> reports 'failed', never faked as 'sent'
+    // Stale (> 300s) and far-future (> 300s) Svix timestamps rejected 401
+    for (const badTs of [String(nowEpoch - 301), String(nowEpoch + 301)]) {
+      const replayRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/inbox/webhooks/inbound-email',
+        headers: {
+          'content-type': 'application/json',
+          'svix-id': 'msg_replay',
+          'svix-timestamp': badTs,
+          'svix-signature': `v1,${signSvix('msg_replay', badTs, body1)}`,
+        },
+        payload: body1,
+      });
+      expect(replayRes.statusCode).toBe(401);
+    }
+
+    // Second distinct message where push fails -> reports 'failed', never faked as 'sent'
+    const body2 = JSON.stringify({
+      to: `reply+${thread.replyToken}@inbound.intelliviaai.com`,
+      from: 'svix@customer.test',
+      textBody: 'Svix signed reply 2',
+      messageId: 'svix-msg-2',
+    });
     const failedPushRes = await ctx.app.inject({
       method: 'POST',
       url: '/api/v1/inbox/webhooks/inbound-email',
       headers: {
         'content-type': 'application/json',
-        'svix-id': svixId,
-        'svix-timestamp': svixTs,
-        'svix-signature': `v1,${sig}`,
+        'svix-id': 'msg_2',
+        'svix-timestamp': freshTs,
+        'svix-signature': `v1,${signSvix('msg_2', freshTs, body2)}`,
       },
-      payload: body,
+      payload: body2,
     });
     expect(failedPushRes.statusCode).toBe(200);
     expect(failedPushRes.json().pushAlertStatus).toBe('failed');
+  });
+
+  it('filters slaBreached before applying limit and deduplicates webhook retries on externalMessageId', async () => {
+    const fixedNow = new Date('2027-01-02T12:00:00.000Z');
+    const pushSpy = vi.fn().mockResolvedValue(undefined);
+    const ctx = await buildInboxTestApp({ now: () => fixedNow, notifyTeamPush: pushSpy });
+    appsToClose.push(() => ctx.app.close());
+
+    // Seed 1 older SLA-breached thread and 5 newer non-breached threads
+    const breached = await ctx.store.createThread({
+      workspaceId: ctx.workspaceId,
+      organizationId: ctx.orgId,
+      channel: 'email',
+      externalThreadKey: 'email:old-breached@test',
+      lastMessageAt: new Date('2027-01-02T10:00:00.000Z'),
+      lastDirection: 'inbound',
+      slaDueAt: new Date('2027-01-02T10:15:00.000Z'),
+      unreadCount: 1,
+    });
+    for (let i = 0; i < 5; i += 1) {
+      await ctx.store.createThread({
+        workspaceId: ctx.workspaceId,
+        organizationId: ctx.orgId,
+        channel: 'email',
+        externalThreadKey: `email:recent-${i}@test`,
+        lastMessageAt: new Date(fixedNow.getTime() - i * 1000),
+        lastDirection: 'outbound',
+        unreadCount: 0,
+      });
+    }
+
+    const slaRes = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/inbox/threads?slaBreached=true&limit=2',
+      headers: {
+        authorization: `Bearer ${ctx.tokens.agent}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+    });
+    expect(slaRes.statusCode).toBe(200);
+    expect(slaRes.json().threads).toHaveLength(1);
+    expect(slaRes.json().threads[0].id).toBe(breached.id);
+
+    // Retry idempotency on inbound email webhook with duplicate messageId
+    const emailBody = JSON.stringify({
+      to: `reply+${breached.replyToken}@inbound.intelliviaai.com`,
+      from: 'old-breached@customer.test',
+      textBody: 'Retry test message',
+      messageId: 'dup-email-1',
+    });
+    const emailSig = signResendHex(emailBody);
+    const firstEmail = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/inbox/webhooks/inbound-email',
+      headers: { 'content-type': 'application/json', 'x-webhook-signature': emailSig },
+      payload: emailBody,
+    });
+    const retryEmail = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/inbox/webhooks/inbound-email',
+      headers: { 'content-type': 'application/json', 'x-webhook-signature': emailSig },
+      payload: emailBody,
+    });
+    expect(firstEmail.statusCode).toBe(200);
+    expect(retryEmail.statusCode).toBe(200);
+    expect(retryEmail.json().deduplicated).toBe(true);
+    expect(retryEmail.json().thread.messages).toHaveLength(1);
+    expect(retryEmail.json().thread.unreadCount).toBe(2);
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+
+    // Retry idempotency on social webhook with duplicate externalMessageId
+    const socialBody = JSON.stringify({
+      channel: 'ig_dm',
+      accountExternalId: 'ig-page-ws-a',
+      externalThreadKey: 'ig-dedup-thread',
+      body: 'Social retry body',
+      externalMessageId: 'dup-social-1',
+    });
+    const socialSig = signMetaHub(socialBody);
+    const firstSocial = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/inbox/webhooks/social',
+      headers: { 'content-type': 'application/json', 'x-hub-signature-256': socialSig },
+      payload: socialBody,
+    });
+    const retrySocial = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/inbox/webhooks/social',
+      headers: { 'content-type': 'application/json', 'x-hub-signature-256': socialSig },
+      payload: socialBody,
+    });
+    expect(firstSocial.statusCode).toBe(200);
+    expect(retrySocial.statusCode).toBe(200);
+    expect(retrySocial.json().deduplicated).toBe(true);
+    expect(retrySocial.json().thread.messages).toHaveLength(1);
+    expect(retrySocial.json().thread.unreadCount).toBe(1);
+    expect(pushSpy).toHaveBeenCalledTimes(2);
+
+    // Concurrent first-message thread creation race (E11000 recovery)
+    const raceThread = await ctx.store.createThread({
+      workspaceId: ctx.workspaceId,
+      organizationId: ctx.orgId,
+      channel: 'ig_dm',
+      externalThreadKey: 'ig-race-thread',
+      lastMessageAt: fixedNow,
+      lastDirection: 'inbound',
+      unreadCount: 1,
+      messages: [],
+    });
+    const findSpy = vi.spyOn(ctx.store, 'findThreadByExternalKey');
+    findSpy.mockResolvedValueOnce(null); // first check misses due to concurrent insert
+    const createSpy = vi.spyOn(ctx.store, 'createThread');
+    createSpy.mockRejectedValueOnce(Object.assign(new Error('E11000 duplicate key'), { code: 11000 }));
+    findSpy.mockResolvedValueOnce(raceThread); // re-read finds winning thread
+
+    const raceBody = JSON.stringify({
+      channel: 'ig_dm',
+      accountExternalId: 'ig-page-ws-a',
+      externalThreadKey: 'ig-race-thread',
+      body: 'Concurrent arrival',
+      externalMessageId: 'race-msg-1',
+    });
+    const raceRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/inbox/webhooks/social',
+      headers: { 'content-type': 'application/json', 'x-hub-signature-256': signMetaHub(raceBody) },
+      payload: raceBody,
+    });
+    expect(raceRes.statusCode).toBe(200);
+    expect(raceRes.json().thread.id).toBe(raceThread.id);
+    expect(raceRes.json().thread.unreadCount).toBe(2);
+    expect(raceRes.json().thread.messages).toHaveLength(1);
+  });
+
+  it('routes social_comment replies in createInboxService to comment-reply endpoints instead of /me/messages', async () => {
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ id: 'comment_reply_1' }), { status: 200 }));
+    const wired = createInboxService({
+      rawEnv: {},
+      integrationsService: {
+        resolveProviderCredentials: vi.fn(async () => ({
+          integrationId: 'int-1',
+          provider: 'meta' as const,
+          authMode: 'oauth_managed' as const,
+          isByok: false,
+          secrets: { accessToken: 'meta-token-123' },
+        })),
+      },
+      messagingService: { sendDirectMessage: vi.fn() },
+      unifiedAIService: { generatePostVariations: vi.fn() },
+      brandKitService: { getBrandKit: vi.fn() },
+      subjectService: { getSubject: vi.fn() },
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+    });
+
+    const memStore = new InMemoryInboxStore();
+    Object.assign(wired, { store: memStore });
+
+    const wsId = new mongoose.Types.ObjectId().toHexString();
+    const orgId = new mongoose.Types.ObjectId().toHexString();
+
+    const fbCommentThread = await memStore.createThread({
+      workspaceId: wsId,
+      organizationId: orgId,
+      channel: 'social_comment',
+      externalThreadKey: 'fb_post_123_comment_456',
+      lastMessageAt: new Date(),
+      lastDirection: 'inbound',
+      unreadCount: 1,
+    });
+    await wired.replyToThread({
+      workspaceId: wsId,
+      organizationId: orgId,
+      threadId: fbCommentThread.id,
+      actorUserId: 'agent-1',
+      rawInput: { body: 'Thanks for commenting!' },
+    });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://graph.facebook.com/v21.0/fb_post_123_comment_456/comments',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ message: 'Thanks for commenting!' }),
+      })
+    );
+
+    const igCommentThread = await memStore.createThread({
+      workspaceId: wsId,
+      organizationId: orgId,
+      channel: 'social_comment',
+      externalThreadKey: 'ig_comment:1789001',
+      lastMessageAt: new Date(),
+      lastDirection: 'inbound',
+      unreadCount: 1,
+    });
+    await wired.replyToThread({
+      workspaceId: wsId,
+      organizationId: orgId,
+      threadId: igCommentThread.id,
+      actorUserId: 'agent-1',
+      rawInput: { body: 'IG reply!' },
+    });
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      'https://graph.facebook.com/v21.0/1789001/replies',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ message: 'IG reply!' }),
+      })
+    );
+
+    const badCommentThread = await memStore.createThread({
+      workspaceId: wsId,
+      organizationId: orgId,
+      channel: 'social_comment',
+      externalThreadKey: '../evil/path',
+      lastMessageAt: new Date(),
+      lastDirection: 'inbound',
+      unreadCount: 1,
+    });
+    await expect(
+      wired.replyToThread({
+        workspaceId: wsId,
+        organizationId: orgId,
+        threadId: badCommentThread.id,
+        actorUserId: 'agent-1',
+        rawInput: { body: 'Traversal' },
+      })
+    ).rejects.toMatchObject({ statusCode: 400 });
   });
 
   it('enforces RBAC: CREATOR denied inbox:reply/read, ANALYST_READONLY read-only, INBOX_AGENT allowed, cross-tenant blocked', async () => {

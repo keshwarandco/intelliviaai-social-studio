@@ -56,8 +56,16 @@ export class InboxSseHub {
       return { accepted: false };
     }
 
+    const preservedHeaders: Record<string, string | number | string[]> = {};
+    for (const [key, value] of Object.entries(reply.getHeaders())) {
+      if (value !== undefined) {
+        preservedHeaders[key] = value;
+      }
+    }
+
     reply.hijack();
     reply.raw.writeHead(200, {
+      ...preservedHeaders,
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
       connection: 'keep-alive',

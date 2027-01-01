@@ -30,6 +30,7 @@ export interface WebhookResult {
   ok: true;
   workspaceId: string;
   thread: PublicInboxThread;
+  deduplicated?: boolean;
   pushAlertStatus?: 'sent' | 'failed';
 }
 
@@ -62,9 +63,13 @@ async function publishResult(
   thread: StoredInboxThread,
   channel: InboxChannel,
   body: string,
-  now: Date
+  now: Date,
+  deduplicated: boolean
 ): Promise<WebhookResult> {
   const pub = toPublicInboxThread(thread, { now });
+  if (deduplicated) {
+    return { ok: true, workspaceId: thread.workspaceId, thread: pub, deduplicated: true };
+  }
   deps.sseHub.publish(thread.workspaceId, 'message.received', { thread: pub });
   let pushAlertStatus: 'sent' | 'failed' | undefined;
   if (deps.notifyTeamPush) {
@@ -88,6 +93,10 @@ async function publishResult(
   };
 }
 
+function isDuplicateKeyError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 11000);
+}
+
 export async function processInboundEmailWebhook(
   deps: WebhookRuntimeDeps,
   params: { rawBody: string; headers: Record<string, string | undefined> }
@@ -95,7 +104,7 @@ export async function processInboundEmailWebhook(
   if (!deps.resendWebhookSecret) {
     throw new InboxError(503, 'Inbound email webhook secret is not configured', 'WEBHOOK_NOT_CONFIGURED');
   }
-  if (!verifyInboundEmailHmac(params.rawBody, params.headers, deps.resendWebhookSecret)) {
+  if (!verifyInboundEmailHmac(params.rawBody, params.headers, deps.resendWebhookSecret, deps.now)) {
     throw new InboxError(401, 'Invalid inbound email webhook signature', 'INVALID_WEBHOOK_SIGNATURE');
   }
 
@@ -123,17 +132,16 @@ export async function processInboundEmailWebhook(
     createdAt: payload.receivedAt ? new Date(payload.receivedAt) : now,
   });
 
-  const updated = await deps.store.appendMessageAndUpdate(thread.workspaceId, thread.id, record, {
+  const appended = await deps.store.appendInboundMessage(thread.workspaceId, thread.id, record, {
     status: 'OPEN',
     lastMessageAt: now,
     lastDirection: 'inbound',
     slaDueAt: new Date(now.getTime() + deps.slaMinutes * 60_000),
     slaBreached: false,
-    unreadCount: thread.unreadCount + 1,
     ...(payload.fromName ? { contactName: payload.fromName } : {}),
   });
-  if (!updated) throw new InboxError(404, 'Inbox thread not found', 'THREAD_NOT_FOUND');
-  return publishResult(deps, updated, 'email', body, now);
+  if (!appended) throw new InboxError(404, 'Inbox thread not found', 'THREAD_NOT_FOUND');
+  return publishResult(deps, appended.thread, 'email', body, now, appended.deduplicated);
 }
 
 export async function processSocialWebhook(
@@ -166,40 +174,59 @@ export async function processSocialWebhook(
     externalMessageId: parsed.externalMessageId,
     createdAt: msgTime,
   });
+  const inboundPatch = {
+    status: 'OPEN' as const,
+    lastMessageAt: msgTime,
+    lastDirection: 'inbound' as const,
+    slaDueAt: new Date(now.getTime() + deps.slaMinutes * 60_000),
+    slaBreached: false,
+    ...(parsed.senderName ? { contactName: parsed.senderName } : {}),
+  };
 
   const existing = await deps.store.findThreadByExternalKey(
     account.workspaceId,
     parsed.channel,
     parsed.externalThreadKey
   );
-  const saved = existing
-    ? await deps.store.appendMessageAndUpdate(account.workspaceId, existing.id, record, {
-        status: 'OPEN',
-        lastMessageAt: msgTime,
-        lastDirection: 'inbound',
-        slaDueAt: new Date(now.getTime() + deps.slaMinutes * 60_000),
-        slaBreached: false,
-        unreadCount: existing.unreadCount + 1,
-        ...(parsed.senderName ? { contactName: parsed.senderName } : {}),
-      })
-    : await deps.store.createThread({
-        workspaceId: account.workspaceId,
-        organizationId: account.organizationId,
-        contactName: parsed.senderName,
-        contactEmail: parsed.senderEmail,
-        contactPhone: parsed.senderPhone,
-        channel: parsed.channel,
-        externalThreadKey: parsed.externalThreadKey,
-        status: 'OPEN',
-        subject: parsed.subject,
-        slaDueAt: new Date(now.getTime() + deps.slaMinutes * 60_000),
-        slaBreached: false,
-        lastMessageAt: msgTime,
-        lastDirection: 'inbound',
-        unreadCount: 1,
-        messages: [record],
-      });
+  if (existing) {
+    const appended = await deps.store.appendInboundMessage(account.workspaceId, existing.id, record, inboundPatch);
+    if (!appended) throw new InboxError(404, 'Inbox thread not found', 'THREAD_NOT_FOUND');
+    return publishResult(deps, appended.thread, parsed.channel, parsed.body, now, appended.deduplicated);
+  }
 
-  if (!saved) throw new InboxError(500, 'Failed to persist inbound social message');
-  return publishResult(deps, saved, parsed.channel, parsed.body, now);
+  try {
+    const created = await deps.store.createThread({
+      workspaceId: account.workspaceId,
+      organizationId: account.organizationId,
+      contactName: parsed.senderName,
+      contactEmail: parsed.senderEmail,
+      contactPhone: parsed.senderPhone,
+      channel: parsed.channel,
+      externalThreadKey: parsed.externalThreadKey,
+      status: 'OPEN',
+      subject: parsed.subject,
+      slaDueAt: inboundPatch.slaDueAt,
+      slaBreached: false,
+      lastMessageAt: msgTime,
+      lastDirection: 'inbound',
+      unreadCount: 1,
+      messages: [record],
+    });
+    return publishResult(deps, created, parsed.channel, parsed.body, now, false);
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      const winner = await deps.store.findThreadByExternalKey(
+        account.workspaceId,
+        parsed.channel,
+        parsed.externalThreadKey
+      );
+      if (winner) {
+        const appended = await deps.store.appendInboundMessage(account.workspaceId, winner.id, record, inboundPatch);
+        if (appended) {
+          return publishResult(deps, appended.thread, parsed.channel, parsed.body, now, appended.deduplicated);
+        }
+      }
+    }
+    throw err;
+  }
 }

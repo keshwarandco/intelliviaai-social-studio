@@ -1,8 +1,9 @@
 import mongoose from 'mongoose';
 import type { InboxChannel } from '@intellivia/shared';
 import { generateInboxReplyToken } from '../../models/inbox-thread.model.js';
-import type { InboxMessageRecord, StoredInboxThread } from './inbox.helpers.js';
+import { isThreadSlaBreached, type InboxMessageRecord, type StoredInboxThread } from './inbox.helpers.js';
 import type {
+  AppendInboundResult,
   CreateInboxThreadInput,
   InboxStore,
   ListInboxThreadsFilter,
@@ -52,12 +53,14 @@ export class InMemoryInboxStore implements InboxStore {
 
   async listThreads(workspaceId: string, filter: ListInboxThreadsFilter = {}): Promise<StoredInboxThread[]> {
     const limit = Math.min(Math.max(filter.limit ?? 50, 1), 200);
+    const now = filter.now ?? new Date();
     return this.threads
       .filter(
         (t) =>
           t.workspaceId === workspaceId &&
           (!filter.channel || t.channel === filter.channel) &&
-          (!filter.status || t.status === filter.status)
+          (!filter.status || t.status === filter.status) &&
+          (filter.slaBreached === undefined || isThreadSlaBreached(t, now) === filter.slaBreached)
       )
       .sort((a, b) => b.lastMessageAt.getTime() - a.lastMessageAt.getTime())
       .slice(0, limit)
@@ -86,6 +89,15 @@ export class InMemoryInboxStore implements InboxStore {
   }
 
   async createThread(input: CreateInboxThreadInput): Promise<StoredInboxThread> {
+    const duplicate = this.threads.find(
+      (t) =>
+        t.workspaceId === input.workspaceId &&
+        t.channel === input.channel &&
+        t.externalThreadKey === input.externalThreadKey
+    );
+    if (duplicate) {
+      throw Object.assign(new Error('E11000 duplicate key error on inbox_threads'), { code: 11000 });
+    }
     const now = new Date();
     const record: StoredInboxThread = {
       ...input,
@@ -121,6 +133,32 @@ export class InMemoryInboxStore implements InboxStore {
     };
     this.threads[idx] = next;
     return cloneThread(next);
+  }
+
+  async appendInboundMessage(
+    workspaceId: string,
+    threadId: string,
+    message: InboxMessageRecord,
+    patch: ThreadUpdatePatch
+  ): Promise<AppendInboundResult | null> {
+    const idx = this.threads.findIndex((t) => t.workspaceId === workspaceId && t.id === threadId);
+    if (idx === -1) return null;
+    const prev = this.threads[idx];
+    if (
+      message.externalMessageId &&
+      prev.messages.some((m) => m.externalMessageId === message.externalMessageId)
+    ) {
+      return { thread: cloneThread(prev), deduplicated: true };
+    }
+    const next: StoredInboxThread = {
+      ...prev,
+      ...applyInMemoryPatch(patch),
+      unreadCount: prev.unreadCount + 1,
+      messages: [...prev.messages, cloneMessage(message)],
+      updatedAt: new Date(),
+    };
+    this.threads[idx] = next;
+    return { thread: cloneThread(next), deduplicated: false };
   }
 
   async updateThread(

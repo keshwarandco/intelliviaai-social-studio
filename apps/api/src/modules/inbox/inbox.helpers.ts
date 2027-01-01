@@ -231,15 +231,24 @@ function safeCompareHex(expectedHex: string, candidateRaw: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+const DEFAULT_SVIX_TOLERANCE_SECONDS = 300;
+
 function verifySvixSignature(
   rawBody: string,
   headers: Record<string, string | undefined>,
-  secret: string
+  secret: string,
+  now: () => Date = () => new Date()
 ): boolean {
   const svixId = headers['svix-id'];
   const svixTs = headers['svix-timestamp'];
   const svixSig = headers['svix-signature'];
   if (!svixId || !svixTs || !svixSig || !/^\d+$/.test(svixTs)) return false;
+
+  const tsSeconds = Number.parseInt(svixTs, 10);
+  const nowSeconds = Math.floor(now().getTime() / 1000);
+  if (!Number.isSafeInteger(tsSeconds) || Math.abs(nowSeconds - tsSeconds) > DEFAULT_SVIX_TOLERANCE_SECONDS) {
+    return false;
+  }
 
   const keyBytes = secret.startsWith('whsec_')
     ? Buffer.from(secret.slice(6), 'base64')
@@ -260,14 +269,15 @@ function verifySvixSignature(
 export function verifyInboundEmailHmac(
   rawBody: string,
   headers: Record<string, string | undefined>,
-  secret: string
+  secret: string,
+  now: () => Date = () => new Date()
 ): boolean {
   const hexHeader = headers['x-webhook-signature'] ?? headers['x-resend-signature'];
   if (hexHeader) {
     const expectedHex = createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
     return safeCompareHex(expectedHex, hexHeader);
   }
-  return verifySvixSignature(rawBody, headers, secret);
+  return verifySvixSignature(rawBody, headers, secret, now);
 }
 
 export function verifyMetaHubHmac(

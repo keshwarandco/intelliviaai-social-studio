@@ -330,24 +330,34 @@ export function createInboxService(options: {
       if (!token) {
         throw new InboxError(503, `No active ${provider} credentials configured for ${channel}`, 'PROVIDER_UNCONFIGURED');
       }
-      let endpoint = 'https://graph.facebook.com/v21.0/me/messages';
+      let endpoint: string;
+      let method: 'POST' | 'PUT' = 'POST';
+      let payload: Record<string, unknown>;
       if (channel === 'gbp_review') {
         const segments = externalThreadKey.split('/').filter(Boolean);
         if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
           throw new InboxError(400, 'Invalid GBP review resource path', 'INVALID_THREAD_KEY');
         }
         endpoint = `https://mybusiness.googleapis.com/v4/${segments.map(encodeURIComponent).join('/')}/reply`;
+        method = 'PUT';
+        payload = { comment: body };
+      } else if (channel === 'social_comment') {
+        const isIg = externalThreadKey.startsWith('ig_comment:');
+        const rawId = isIg ? externalThreadKey.slice('ig_comment:'.length) : externalThreadKey.replace(/^fb_comment:/, '');
+        if (!rawId || rawId === '.' || rawId === '..' || /[/?#\s]/.test(rawId)) {
+          throw new InboxError(400, 'Invalid social_comment thread key', 'INVALID_THREAD_KEY');
+        }
+        endpoint = `https://graph.facebook.com/v21.0/${encodeURIComponent(rawId)}/${isIg ? 'replies' : 'comments'}`;
+        payload = { message: body };
+      } else if (channel === 'ig_dm' || channel === 'fb_dm') {
+        endpoint = 'https://graph.facebook.com/v21.0/me/messages';
+        payload = { recipient: { id: externalThreadKey }, message: { text: body } };
+      } else {
+        throw new InboxError(501, `Unsupported outbound social channel "${channel}"`, 'UNSUPPORTED_CHANNEL');
       }
-      const payload =
-        channel === 'gbp_review'
-          ? { comment: body }
-          : { recipient: { id: externalThreadKey }, message: { text: body } };
       const res = await fetchImpl(endpoint, {
-        method: channel === 'gbp_review' ? 'PUT' : 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${token}`,
-        },
+        method,
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(CHAT_TIMEOUT_MS),
       });

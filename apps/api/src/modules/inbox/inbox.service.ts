@@ -89,15 +89,16 @@ export class InboxService {
   async listThreads(workspaceId: string, rawFilter: unknown): Promise<PublicInboxThread[]> {
     const filter = ListInboxThreadsQuerySchema.parse(rawFilter ?? {});
     const now = this.now();
+    const slaBreached =
+      filter.slaBreached === undefined ? undefined : filter.slaBreached === 'true';
     const threads = await this.store.listThreads(workspaceId, {
       channel: filter.channel,
       status: filter.status,
+      slaBreached,
+      now,
       limit: filter.limit,
     });
-    const mapped = threads.map((t) => toPublicInboxThread(t, { now }));
-    if (filter.slaBreached === 'true') return mapped.filter((t) => t.slaBreached);
-    if (filter.slaBreached === 'false') return mapped.filter((t) => !t.slaBreached);
-    return mapped;
+    return threads.map((t) => toPublicInboxThread(t, { now }));
   }
 
   async getThread(workspaceId: string, threadId: string): Promise<PublicInboxThread> {
