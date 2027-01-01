@@ -55,12 +55,37 @@ export interface StoredDeliveryReceipt {
   updatedAt: Date;
 }
 
+export type DeliveryReceiptUpdatePatch = Partial<
+  Pick<
+    StoredDeliveryReceipt,
+    'status' | 'errorCode' | 'errorMessage' | 'externalMessageId' | 'sentAt'
+  >
+>;
+
 export interface MessagingStore {
   findContact(workspaceId: string, contactId: string): Promise<ContactMessagingTarget | null>;
   getWorkspaceComplianceConfig(workspaceId: string): Promise<WorkspaceComplianceConfig | null>;
+  findReceiptByIdempotencyKey(
+    workspaceId: string,
+    idempotencyKey: string
+  ): Promise<StoredDeliveryReceipt | null>;
   createDeliveryReceipt(
     input: Omit<StoredDeliveryReceipt, 'id' | 'createdAt' | 'updatedAt'>
   ): Promise<StoredDeliveryReceipt>;
+  updateReceipt(
+    workspaceId: string,
+    receiptId: string,
+    patch: DeliveryReceiptUpdatePatch
+  ): Promise<StoredDeliveryReceipt | null>;
+}
+
+function isMongoDuplicateKeyError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'code' in err &&
+      (err as { code?: unknown }).code === 11000
+  );
 }
 
 type LeanReceipt = DeliveryReceiptDoc & { _id: { toHexString(): string } };
@@ -158,11 +183,45 @@ export class MongoMessagingStore implements MessagingStore {
     };
   }
 
+  async findReceiptByIdempotencyKey(
+    workspaceId: string,
+    idempotencyKey: string
+  ): Promise<StoredDeliveryReceipt | null> {
+    if (!isValidObjectIdValue(workspaceId)) return null;
+    const doc = await DeliveryReceiptModel.findOne({ workspaceId, idempotencyKey }).lean();
+    return doc ? mapMongoReceipt(doc as LeanReceipt) : null;
+  }
+
   async createDeliveryReceipt(
     input: Omit<StoredDeliveryReceipt, 'id' | 'createdAt' | 'updatedAt'>
   ): Promise<StoredDeliveryReceipt> {
-    const created = await DeliveryReceiptModel.create(input);
-    return mapMongoReceipt(created.toObject() as LeanReceipt);
+    try {
+      const created = await DeliveryReceiptModel.create(input);
+      return mapMongoReceipt(created.toObject() as LeanReceipt);
+    } catch (err) {
+      if (isMongoDuplicateKeyError(err)) {
+        throw new MessagingError(
+          409,
+          'Duplicate delivery receipt idempotencyKey',
+          'DUPLICATE_IDEMPOTENCY_KEY'
+        );
+      }
+      throw err;
+    }
+  }
+
+  async updateReceipt(
+    workspaceId: string,
+    receiptId: string,
+    patch: DeliveryReceiptUpdatePatch
+  ): Promise<StoredDeliveryReceipt | null> {
+    if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(receiptId)) return null;
+    const updated = await DeliveryReceiptModel.findOneAndUpdate(
+      { workspaceId, _id: receiptId },
+      { $set: patch },
+      { new: true }
+    ).lean();
+    return updated ? mapMongoReceipt(updated as LeanReceipt) : null;
   }
 }
 
@@ -189,6 +248,16 @@ export class InMemoryMessagingStore implements MessagingStore {
     return found ? { ...found } : null;
   }
 
+  async findReceiptByIdempotencyKey(
+    workspaceId: string,
+    idempotencyKey: string
+  ): Promise<StoredDeliveryReceipt | null> {
+    const found = this.receipts.find(
+      (r) => r.workspaceId === workspaceId && r.idempotencyKey === idempotencyKey
+    );
+    return found ? { ...found } : null;
+  }
+
   async createDeliveryReceipt(
     input: Omit<StoredDeliveryReceipt, 'id' | 'createdAt' | 'updatedAt'>
   ): Promise<StoredDeliveryReceipt> {
@@ -196,7 +265,11 @@ export class InMemoryMessagingStore implements MessagingStore {
       (r) => r.workspaceId === input.workspaceId && r.idempotencyKey === input.idempotencyKey
     );
     if (duplicate) {
-      throw new MessagingError(409, 'Duplicate delivery receipt idempotencyKey');
+      throw new MessagingError(
+        409,
+        'Duplicate delivery receipt idempotencyKey',
+        'DUPLICATE_IDEMPOTENCY_KEY'
+      );
     }
     const now = new Date();
     const record: StoredDeliveryReceipt = {
@@ -207,5 +280,23 @@ export class InMemoryMessagingStore implements MessagingStore {
     };
     this.receipts.push(record);
     return { ...record };
+  }
+
+  async updateReceipt(
+    workspaceId: string,
+    receiptId: string,
+    patch: DeliveryReceiptUpdatePatch
+  ): Promise<StoredDeliveryReceipt | null> {
+    const idx = this.receipts.findIndex(
+      (r) => r.workspaceId === workspaceId && r.id === receiptId
+    );
+    if (idx === -1) return null;
+    const updated: StoredDeliveryReceipt = {
+      ...this.receipts[idx],
+      ...patch,
+      updatedAt: new Date(),
+    };
+    this.receipts[idx] = updated;
+    return { ...updated };
   }
 }

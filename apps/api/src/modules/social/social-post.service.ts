@@ -212,9 +212,11 @@ export class SocialPostService {
       throw new SocialPostError(404, 'Social post not found');
     }
     const nextState = SocialPostStateMachine.transition(post.state, 'PENDING_APPROVAL');
-    const updated = await this.store.updateById(workspaceId, postId, { state: nextState });
+    const updated = await this.store.updateByIdIfState(workspaceId, postId, post.state, {
+      state: nextState,
+    });
     if (!updated) {
-      throw new SocialPostError(404, 'Social post not found');
+      throw new SocialPostError(409, 'Social post state changed concurrently');
     }
     return toPublicSocialPost(updated);
   }
@@ -229,13 +231,13 @@ export class SocialPostService {
       throw new SocialPostError(404, 'Social post not found');
     }
     const nextState = SocialPostStateMachine.transition(post.state, 'APPROVED');
-    const updated = await this.store.updateById(workspaceId, postId, {
+    const updated = await this.store.updateByIdIfState(workspaceId, postId, post.state, {
       state: nextState,
       approvedByUserId: approverUserId,
       approvedAt: this.now(),
     });
     if (!updated) {
-      throw new SocialPostError(404, 'Social post not found');
+      throw new SocialPostError(409, 'Social post state changed concurrently');
     }
     return toPublicSocialPost(updated);
   }
@@ -252,43 +254,64 @@ export class SocialPostService {
       throw new SocialPostError(404, 'Social post not found');
     }
 
-    const nextState = SocialPostStateMachine.transition(post.state, 'SCHEDULED');
+    const previousState = post.state;
+    const nextState = SocialPostStateMachine.transition(previousState, 'SCHEDULED');
     const scheduledAt = parsed.scheduledAt
       ? new Date(parsed.scheduledAt)
       : post.scheduledAt ?? this.now();
 
-    const updated = await this.store.updateById(workspaceId, postId, {
+    const updated = await this.store.updateByIdIfState(workspaceId, postId, previousState, {
       state: nextState,
       scheduledAt,
     });
     if (!updated) {
-      throw new SocialPostError(404, 'Social post not found');
+      throw new SocialPostError(409, 'Social post state changed concurrently');
     }
 
-    await this.enqueueOutbox({
-      workspaceId,
-      organizationId: organizationId ?? post.organizationId,
-      eventType: 'social.post.scheduled',
-      aggregateType: 'SocialPost',
-      aggregateId: post.id,
-      idempotencyKey: `social.post.scheduled:${post.id}:${scheduledAt.toISOString()}`,
-      nextAttemptAt: scheduledAt,
-      payload: {
-        postId: post.id,
+    try {
+      await this.enqueueOutbox({
         workspaceId,
         organizationId: organizationId ?? post.organizationId,
-        title: post.title,
-        caption: post.caption,
-        hashtags: post.hashtags,
-        mediaUrls: post.mediaUrls,
-        firstComment: post.firstComment,
-        targets: post.targets.map((t) => ({
-          provider: t.provider,
-          integrationId: t.integrationId,
-        })),
-        scheduledAt: scheduledAt.toISOString(),
-      },
-    });
+        eventType: 'social.post.scheduled',
+        aggregateType: 'SocialPost',
+        aggregateId: post.id,
+        idempotencyKey: `social.post.scheduled:${post.id}:${scheduledAt.toISOString()}`,
+        nextAttemptAt: scheduledAt,
+        payload: {
+          postId: post.id,
+          workspaceId,
+          organizationId: organizationId ?? post.organizationId,
+          title: post.title,
+          caption: post.caption,
+          hashtags: post.hashtags,
+          mediaUrls: post.mediaUrls,
+          firstComment: post.firstComment,
+          targets: post.targets.map((t) => ({
+            provider: t.provider,
+            integrationId: t.integrationId,
+          })),
+          scheduledAt: scheduledAt.toISOString(),
+        },
+      });
+    } catch (err) {
+      try {
+        await this.store.updateByIdIfState(workspaceId, postId, nextState, {
+          state: previousState,
+          scheduledAt: post.scheduledAt,
+        });
+      } catch (revertErr) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            event: 'social_post.schedule_revert_failed',
+            workspaceId,
+            postId,
+            error: revertErr instanceof Error ? revertErr.message : String(revertErr),
+          })
+        );
+      }
+      throw err;
+    }
 
     return toPublicSocialPost(updated);
   }

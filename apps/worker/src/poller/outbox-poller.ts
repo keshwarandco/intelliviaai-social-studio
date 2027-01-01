@@ -79,7 +79,8 @@ export class OutboxPoller {
   private readonly maxBackoffMs: number;
   private readonly now: () => Date;
   private timer: NodeJS.Timeout | null = null;
-  private polling = false;
+  private activePollPromise: Promise<PollCycleSummary> | null = null;
+  private stopped = false;
 
   constructor(options: OutboxPollerOptions) {
     this.store = options.store;
@@ -95,11 +96,20 @@ export class OutboxPoller {
    * Polls due pending outbox events once and enqueues them onto BullMQ queues.
    */
   async pollOnce(): Promise<PollCycleSummary> {
-    if (this.polling) {
+    if (this.activePollPromise || this.stopped) {
       return { claimed: 0, dispatched: 0, retried: 0, failed: 0 };
     }
 
-    this.polling = true;
+    const run = this.executePollOnce().finally(() => {
+      if (this.activePollPromise === run) {
+        this.activePollPromise = null;
+      }
+    });
+    this.activePollPromise = run;
+    return run;
+  }
+
+  private async executePollOnce(): Promise<PollCycleSummary> {
     const summary: PollCycleSummary = {
       claimed: 0,
       dispatched: 0,
@@ -107,74 +117,71 @@ export class OutboxPoller {
       failed: 0,
     };
 
-    try {
-      const currentTime = this.now();
-      const events = await this.store.findDuePending(currentTime, this.batchSize);
-      summary.claimed = events.length;
+    const currentTime = this.now();
+    const events = await this.store.findDuePending(currentTime, this.batchSize);
+    summary.claimed = events.length;
 
-      for (const event of events) {
-        const queueName = EVENT_QUEUE_MAP[event.eventType];
-        if (!queueName) {
-          await this.store.markRetryOrFailed(event.id, event.workspaceId, {
-            attempts: event.attempts + 1,
-            status: 'failed',
-            lastError: `Unsupported outbox eventType: ${event.eventType}`,
-          });
-          summary.failed += 1;
-          continue;
-        }
-
-        try {
-          await this.queues[queueName].add(
-            event.eventType,
-            {
-              ...event.payload,
-              workspaceId: event.workspaceId,
-              ...(event.organizationId ? { organizationId: event.organizationId } : {}),
-              outboxEventId: event.id,
-              idempotencyKey: event.idempotencyKey,
-            },
-            {
-              jobId: sanitizeBullJobId(event.idempotencyKey),
-              removeOnComplete: 100,
-              removeOnFail: 200,
-            }
-          );
-          await this.store.markDispatched(event.id, event.workspaceId, this.now());
-          summary.dispatched += 1;
-        } catch (err) {
-          const attempts = event.attempts + 1;
-          const errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 1900);
-          if (attempts >= this.maxAttempts) {
-            await this.store.markRetryOrFailed(event.id, event.workspaceId, {
-              attempts,
-              status: 'failed',
-              lastError: errorMessage,
-            });
-            summary.failed += 1;
-          } else {
-            const backoffMs = Math.min(
-              this.maxBackoffMs,
-              this.baseBackoffMs * Math.pow(2, attempts - 1)
-            );
-            await this.store.markRetryOrFailed(event.id, event.workspaceId, {
-              attempts,
-              status: 'pending',
-              lastError: errorMessage,
-              nextAttemptAt: new Date(this.now().getTime() + backoffMs),
-            });
-            summary.retried += 1;
-          }
-        }
+    for (const event of events) {
+      const queueName = EVENT_QUEUE_MAP[event.eventType];
+      if (!queueName) {
+        await this.store.markRetryOrFailed(event.id, event.workspaceId, {
+          attempts: event.attempts + 1,
+          status: 'failed',
+          lastError: `Unsupported outbox eventType: ${event.eventType}`,
+        });
+        summary.failed += 1;
+        continue;
       }
 
-      return summary;
-    } finally {
-      this.polling = false;
+      try {
+        await this.queues[queueName].add(
+          event.eventType,
+          {
+            ...event.payload,
+            workspaceId: event.workspaceId,
+            ...(event.organizationId ? { organizationId: event.organizationId } : {}),
+            outboxEventId: event.id,
+            idempotencyKey: event.idempotencyKey,
+          },
+          {
+            jobId: sanitizeBullJobId(event.idempotencyKey),
+            removeOnComplete: 100,
+            removeOnFail: 200,
+          }
+        );
+        await this.store.markDispatched(event.id, event.workspaceId, this.now());
+        summary.dispatched += 1;
+      } catch (err) {
+        const attempts = event.attempts + 1;
+        const errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 1900);
+        if (attempts >= this.maxAttempts) {
+          await this.store.markRetryOrFailed(event.id, event.workspaceId, {
+            attempts,
+            status: 'failed',
+            lastError: errorMessage,
+          });
+          summary.failed += 1;
+        } else {
+          const backoffMs = Math.min(
+            this.maxBackoffMs,
+            this.baseBackoffMs * Math.pow(2, attempts - 1)
+          );
+          await this.store.markRetryOrFailed(event.id, event.workspaceId, {
+            attempts,
+            status: 'pending',
+            lastError: errorMessage,
+            nextAttemptAt: new Date(this.now().getTime() + backoffMs),
+          });
+          summary.retried += 1;
+        }
+      }
     }
+
+    return summary;
   }
 
   start(intervalMs = 2_000): void {
+    this.stopped = false;
     if (this.timer) return;
     this.timer = setInterval(() => {
       void this.pollOnce().catch((err) => {
@@ -185,9 +192,13 @@ export class OutboxPoller {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.activePollPromise) {
+      await this.activePollPromise.catch(() => undefined);
     }
   }
 }

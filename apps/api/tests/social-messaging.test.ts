@@ -221,21 +221,36 @@ describe('Social & Messaging HTTP routes (RBAC, outbox, compliance preflight, cr
 
     const contactAllowedId = new mongoose.Types.ObjectId().toHexString();
     const contactOptOutId = new mongoose.Types.ObjectId().toHexString();
+    const contactMissingFieldsId = new mongoose.Types.ObjectId().toHexString();
     messagingStore.seedContact(wsAId, {
       id: contactAllowedId,
+      email: 'allowed@example.com',
+      phone: '+447700900123',
       country: 'GB',
       timezone: 'Europe/London',
       smsOptIn: true,
       emailOptIn: true,
       whatsappOptIn: true,
+      rcsOptIn: true,
     });
     messagingStore.seedContact(wsAId, {
       id: contactOptOutId,
+      email: 'optout@example.com',
+      phone: '+447700900124',
       country: 'GB',
       timezone: 'Europe/London',
       smsOptIn: false,
       emailOptIn: false,
       whatsappOptIn: false,
+    });
+    messagingStore.seedContact(wsAId, {
+      id: contactMissingFieldsId,
+      country: 'GB',
+      timezone: 'Europe/London',
+      smsOptIn: true,
+      emailOptIn: true,
+      whatsappOptIn: true,
+      rcsOptIn: true,
     });
 
     const creditStore = new InMemoryAtomicCreditStore({ [orgAId]: 10 });
@@ -301,8 +316,13 @@ describe('Social & Messaging HTTP routes (RBAC, outbox, compliance preflight, cr
       enqueueOutbox,
       creditLedger,
       integrationsService,
+      messagingStore,
+      messagingService,
+      socialStore,
+      socialPostService,
       contactAllowedId,
       contactOptOutId,
+      contactMissingFieldsId,
     };
   }
 
@@ -515,5 +535,246 @@ describe('Social & Messaging HTTP routes (RBAC, outbox, compliance preflight, cr
     expect(deferredRes.json().receipt.deferUntilUtc).toBeDefined();
     expect(await creditLedger.getBalance(orgAId)).toBe(10);
     expect(outboxEvents).toHaveLength(0);
+  });
+
+  it('handles idempotent retry without refunding credit, rolls back orphaned QUEUED receipt on outbox failure, validates channel/provider & required fields, and forwards payload fields', async () => {
+    const {
+      app,
+      orgAId,
+      wsAId,
+      adminToken,
+      outboxEvents,
+      enqueueOutbox,
+      creditLedger,
+      integrationsService,
+      messagingStore,
+      contactAllowedId,
+      contactMissingFieldsId,
+    } = await buildSocialMessagingTestApp(new Date('2027-01-01T12:00:00Z'));
+
+    // 1. Channel/provider mismatch -> 400 CHANNEL_PROVIDER_MISMATCH
+    const mismatchRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/messaging/send',
+      headers: { authorization: `Bearer ${adminToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contactId: contactAllowedId,
+        channel: 'email',
+        provider: 'twilio_sms',
+        subject: 'Mismatch',
+        body: 'Should fail',
+      },
+    });
+    expect(mismatchRes.statusCode).toBe(400);
+    expect(mismatchRes.json().code).toBe('CHANNEL_PROVIDER_MISMATCH');
+    expect(await creditLedger.getBalance(orgAId)).toBe(10);
+
+    // 2. Missing email/subject/phone -> 400 before reserving credits
+    const missingEmailRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/messaging/send',
+      headers: { authorization: `Bearer ${adminToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contactId: contactMissingFieldsId,
+        channel: 'email',
+        subject: 'No email on contact',
+        body: 'Hello',
+      },
+    });
+    expect(missingEmailRes.statusCode).toBe(400);
+
+    const missingSubjectRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/messaging/send',
+      headers: { authorization: `Bearer ${adminToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contactId: contactAllowedId,
+        channel: 'email',
+        body: 'Missing subject',
+      },
+    });
+    expect(missingSubjectRes.statusCode).toBe(400);
+
+    const missingPhoneRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/messaging/send',
+      headers: { authorization: `Bearer ${adminToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contactId: contactMissingFieldsId,
+        channel: 'sms',
+        body: 'No phone on contact',
+      },
+    });
+    expect(missingPhoneRes.statusCode).toBe(400);
+    expect(await creditLedger.getBalance(orgAId)).toBe(10);
+
+    // 3. Configure BYO secrets with fromEmail/senderHeader/dltEntityId on platform/integration or SMS
+    await integrationsService.createIntegration(wsAId, {
+      provider: 'twilio_sms',
+      authMode: 'platform_managed',
+      status: 'active',
+      metadata: { dltEntityId: 'ENT_META_1' },
+    });
+    await integrationsService.createIntegration(wsAId, {
+      provider: 'resend_email',
+      authMode: 'byo_app_credentials',
+      secrets: { apiKey: 're_live', fromEmail: 'sender@brand.example' },
+    });
+
+    const firstSend = await app.inject({
+      method: 'POST',
+      url: '/api/v1/messaging/send',
+      headers: { authorization: `Bearer ${adminToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contactId: contactAllowedId,
+        channel: 'email',
+        subject: 'Forwarded payload',
+        body: 'Hello!',
+        replyToToken: 'tok_fwd_1',
+        idempotencyKey: 'idem-email-1',
+      },
+    });
+    expect(firstSend.statusCode).toBe(202);
+    expect(outboxEvents).toHaveLength(1);
+    expect(outboxEvents[0].payload).toMatchObject({
+      country: 'GB',
+      from: 'sender@brand.example',
+      replyToToken: 'tok_fwd_1',
+    });
+
+    // Forwarded senderHeader & country for SMS
+    const smsSend = await app.inject({
+      method: 'POST',
+      url: '/api/v1/messaging/send',
+      headers: { authorization: `Bearer ${adminToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contactId: contactAllowedId,
+        channel: 'sms',
+        body: 'SMS payload test',
+        senderHeader: 'BRANDX',
+        idempotencyKey: 'idem-sms-1',
+      },
+    });
+    expect(smsSend.statusCode).toBe(202);
+    expect(await creditLedger.getBalance(orgAId)).toBe(9);
+    expect(outboxEvents[1].payload).toMatchObject({
+      country: 'GB',
+      senderHeader: 'BRANDX',
+    });
+
+    // 4. Idempotent retry on same idempotencyKey MUST NOT refund credit or duplicate outbox
+    const refundSpy = vi.spyOn(creditLedger, 'refundReservation');
+    const retryRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/messaging/send',
+      headers: { authorization: `Bearer ${adminToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contactId: contactAllowedId,
+        channel: 'sms',
+        body: 'SMS payload test',
+        senderHeader: 'BRANDX',
+        idempotencyKey: 'idem-sms-1',
+      },
+    });
+    expect(retryRes.statusCode).toBe(202);
+    expect(retryRes.json().receipt.id).toBe(smsSend.json().receipt.id);
+    expect(retryRes.json().receipt.status).toBe('QUEUED');
+    expect(refundSpy).not.toHaveBeenCalled();
+    expect(await creditLedger.getBalance(orgAId)).toBe(9);
+    expect(outboxEvents).toHaveLength(2);
+    refundSpy.mockRestore();
+
+    // 5. Concurrent duplicate-key 409 on createDeliveryReceipt returns existing receipt without refunding winner's credit
+    const originalFind = messagingStore.findReceiptByIdempotencyKey.bind(messagingStore);
+    const findSpy = vi
+      .spyOn(messagingStore, 'findReceiptByIdempotencyKey')
+      .mockResolvedValueOnce(null)
+      .mockImplementation(originalFind);
+    const concurrentRefundSpy = vi.spyOn(creditLedger, 'refundReservation');
+    const concurrentRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/messaging/send',
+      headers: { authorization: `Bearer ${adminToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contactId: contactAllowedId,
+        channel: 'sms',
+        body: 'SMS payload test',
+        idempotencyKey: 'idem-sms-1',
+      },
+    });
+    expect(concurrentRes.statusCode).toBe(202);
+    expect(concurrentRes.json().receipt.id).toBe(smsSend.json().receipt.id);
+    expect(concurrentRefundSpy).not.toHaveBeenCalled();
+    expect(await creditLedger.getBalance(orgAId)).toBe(9);
+    findSpy.mockRestore();
+    concurrentRefundSpy.mockRestore();
+
+    // 6. Outbox failure rolls back orphaned QUEUED receipt to FAILED and refunds credit
+    enqueueOutbox.mockRejectedValueOnce(new Error('Mongo outbox down'));
+    const failRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/messaging/send',
+      headers: { authorization: `Bearer ${adminToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        contactId: contactAllowedId,
+        channel: 'sms',
+        body: 'Will fail enqueue',
+        idempotencyKey: 'idem-sms-fail',
+      },
+    });
+    expect(failRes.statusCode).toBe(500);
+    expect(await creditLedger.getBalance(orgAId)).toBe(9);
+    const rolledBack = messagingStore.receipts.find((r) => r.idempotencyKey === 'idem-sms-fail');
+    expect(rolledBack).toBeDefined();
+    expect(rolledBack?.status).toBe('FAILED');
+    expect(rolledBack?.errorCode).toBe('OUTBOX_ENQUEUE_FAILED');
+  });
+
+  it('enforces atomic CAS state guard (409) and reverts SCHEDULED -> APPROVED if enqueueOutbox fails in SocialPostService', async () => {
+    const {
+      wsAId,
+      orgAId,
+      enqueueOutbox,
+      socialStore,
+      socialPostService,
+    } = await buildSocialMessagingTestApp();
+
+    const draft = await socialPostService.createDraft(
+      wsAId,
+      {
+        caption: 'CAS test post',
+        targets: [{ provider: 'meta_fb', integrationId: 'int-fb-1' }],
+      },
+      'user-1',
+      orgAId
+    );
+    await socialPostService.submitForApproval(wsAId, draft.id);
+    await socialPostService.approvePost(wsAId, draft.id, 'approver-1');
+
+    // Simulate concurrent state change between findById and updateByIdIfState -> 409 Conflict
+    const casSpy = vi.spyOn(socialStore, 'updateByIdIfState').mockResolvedValueOnce(null);
+    await expect(
+      socialPostService.schedulePost(
+        wsAId,
+        draft.id,
+        { scheduledAt: '2027-01-02T10:00:00Z' },
+        orgAId
+      )
+    ).rejects.toMatchObject({ statusCode: 409 });
+    casSpy.mockRestore();
+
+    // Simulate enqueueOutbox failure -> reverts state cleanly from SCHEDULED back to APPROVED
+    enqueueOutbox.mockRejectedValueOnce(new Error('Outbox write failed'));
+    await expect(
+      socialPostService.schedulePost(
+        wsAId,
+        draft.id,
+        { scheduledAt: '2027-01-02T10:00:00Z' },
+        orgAId
+      )
+    ).rejects.toThrow(/Outbox write failed/);
+
+    const reverted = await socialStore.findById(wsAId, draft.id);
+    expect(reverted?.state).toBe('APPROVED');
   });
 });

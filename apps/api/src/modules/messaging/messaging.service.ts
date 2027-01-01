@@ -47,12 +47,25 @@ const MESSAGING_PROVIDERS = [
   'web_push',
 ] as const;
 
+export const CHANNEL_ALLOWED_PROVIDERS: Record<
+  DirectChannel,
+  readonly (typeof MESSAGING_PROVIDERS)[number][]
+> = {
+  email: ['resend_email', 'aws_ses'],
+  whatsapp: ['meta_whatsapp_cloud'],
+  sms: ['twilio_sms', 'smsgatewayhub_dlt', 'msg91_dlt'],
+  rcs: ['gupshup_rcs'],
+  web_push: ['web_push'],
+};
+
 export const SendDirectMessageSchema = z.object({
   contactId: z.string().trim().min(1).max(128),
   channel: DirectChannelSchema,
   provider: z.enum(MESSAGING_PROVIDERS).optional(),
   subject: z.string().trim().min(1).max(300).optional(),
   body: z.string().trim().min(1).max(10000),
+  from: z.string().trim().min(1).max(320).optional(),
+  senderHeader: z.string().trim().min(1).max(32).optional(),
   templateName: z.string().trim().min(1).max(160).optional(),
   dltTemplateId: z.string().trim().min(1).max(128).optional(),
   replyToToken: z.string().trim().min(1).max(160).optional(),
@@ -96,11 +109,27 @@ export function creditCategoryForChannel(channel: DirectChannel): CreditCategory
   }
 }
 
+export function validateChannelProvider(
+  channel: DirectChannel,
+  explicitProvider?: (typeof MESSAGING_PROVIDERS)[number]
+): void {
+  if (!explicitProvider) return;
+  const allowed = CHANNEL_ALLOWED_PROVIDERS[channel];
+  if (!allowed.includes(explicitProvider)) {
+    throw new MessagingError(
+      400,
+      `Provider "${explicitProvider}" is not compatible with channel "${channel}"`,
+      'CHANNEL_PROVIDER_MISMATCH'
+    );
+  }
+}
+
 export function resolveMessagingProvider(
   channel: DirectChannel,
   recipientCountry: TargetCountry,
   explicitProvider?: (typeof MESSAGING_PROVIDERS)[number]
 ): IntegrationProvider {
+  validateChannelProvider(channel, explicitProvider);
   if (explicitProvider) {
     return explicitProvider;
   }
@@ -116,6 +145,80 @@ export function resolveMessagingProvider(
     case 'web_push':
       return 'web_push';
   }
+}
+
+function validateRequiredChannelFields(
+  channel: DirectChannel,
+  contact: ContactMessagingTarget,
+  subject?: string
+): void {
+  if (channel === 'email') {
+    if (!contact.email?.trim()) {
+      throw new MessagingError(
+        400,
+        'Contact email is required for email channel',
+        'MISSING_RECIPIENT_EMAIL'
+      );
+    }
+    if (!subject?.trim()) {
+      throw new MessagingError(
+        400,
+        'Subject is required for email channel',
+        'MISSING_EMAIL_SUBJECT'
+      );
+    }
+    return;
+  }
+  if ((channel === 'sms' || channel === 'whatsapp' || channel === 'rcs') && !contact.phone?.trim()) {
+    throw new MessagingError(
+      400,
+      `Contact phone is required for ${channel} channel`,
+      'MISSING_RECIPIENT_PHONE'
+    );
+  }
+}
+
+function isDuplicateReceiptError(err: unknown): boolean {
+  if (err instanceof MessagingError && err.statusCode === 409) {
+    return true;
+  }
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'code' in err &&
+      (err as { code?: unknown }).code === 11000
+  );
+}
+
+function buildReplayResult(receipt: StoredDeliveryReceipt): SendDirectMessageResult {
+  if (receipt.status === 'DEFERRED') {
+    return {
+      httpStatus: 202,
+      receipt: toPublicDeliveryReceipt(receipt),
+      decision: {
+        allowed: false,
+        code: receipt.errorCode ?? 'QUIET_HOURS_DEFERRED',
+        reason: receipt.errorMessage,
+        deferUntilUtc: receipt.deferUntilUtc,
+      },
+    };
+  }
+  if (receipt.status === 'FAILED') {
+    return {
+      httpStatus: 422,
+      receipt: toPublicDeliveryReceipt(receipt),
+      decision: {
+        allowed: false,
+        code: receipt.errorCode ?? 'DELIVERY_FAILED',
+        reason: receipt.errorMessage,
+      },
+    };
+  }
+  return {
+    httpStatus: 202,
+    receipt: toPublicDeliveryReceipt(receipt),
+    decision: { allowed: true },
+  };
 }
 
 export function toPublicDeliveryReceipt(receipt: StoredDeliveryReceipt): PublicDeliveryReceipt {
@@ -176,6 +279,8 @@ export class MessagingService {
     rawInput: unknown;
   }): Promise<SendDirectMessageResult> {
     const parsed = SendDirectMessageSchema.parse(params.rawInput);
+    validateChannelProvider(parsed.channel, parsed.provider);
+
     const contact = await this.store.findContact(params.workspaceId, parsed.contactId);
     if (!contact) {
       throw new MessagingError(404, 'Contact not found');
@@ -186,8 +291,19 @@ export class MessagingService {
       throw new MessagingError(404, 'Workspace not found');
     }
 
+    validateRequiredChannelFields(parsed.channel, contact, parsed.subject);
+
     const provider = resolveMessagingProvider(parsed.channel, contact.country, parsed.provider);
     const idempotencyKey = parsed.idempotencyKey ?? `msg:${params.workspaceId}:${randomUUID()}`;
+
+    const existingReceipt = await this.store.findReceiptByIdempotencyKey(
+      params.workspaceId,
+      idempotencyKey
+    );
+    if (existingReceipt) {
+      return buildReplayResult(existingReceipt);
+    }
+
     const decision = checkRecipientCompliance({
       workspace: wsConfig,
       contact,
@@ -199,27 +315,39 @@ export class MessagingService {
     if (!decision.allowed) {
       const status: DeliveryReceiptStatus =
         decision.code === 'QUIET_HOURS_DEFERRED' ? 'DEFERRED' : 'FAILED';
-      const receipt = await this.store.createDeliveryReceipt({
-        workspaceId: params.workspaceId,
-        organizationId: params.organizationId,
-        contactId: contact.id,
-        channel: parsed.channel,
-        provider,
-        idempotencyKey,
-        status,
-        errorCode: decision.code,
-        errorMessage: decision.reason,
-        dltTemplateId: parsed.dltTemplateId,
-        replyToToken: parsed.replyToToken,
-        deferUntilUtc: decision.deferUntilUtc,
-        byokBypass: false,
-      });
-
-      return {
-        httpStatus: status === 'DEFERRED' ? 202 : 422,
-        receipt: toPublicDeliveryReceipt(receipt),
-        decision,
-      };
+      try {
+        const receipt = await this.store.createDeliveryReceipt({
+          workspaceId: params.workspaceId,
+          organizationId: params.organizationId,
+          contactId: contact.id,
+          channel: parsed.channel,
+          provider,
+          idempotencyKey,
+          status,
+          errorCode: decision.code,
+          errorMessage: decision.reason,
+          dltTemplateId: parsed.dltTemplateId,
+          replyToToken: parsed.replyToToken,
+          deferUntilUtc: decision.deferUntilUtc,
+          byokBypass: false,
+        });
+        return {
+          httpStatus: status === 'DEFERRED' ? 202 : 422,
+          receipt: toPublicDeliveryReceipt(receipt),
+          decision,
+        };
+      } catch (err) {
+        if (isDuplicateReceiptError(err)) {
+          const winner = await this.store.findReceiptByIdempotencyKey(
+            params.workspaceId,
+            idempotencyKey
+          );
+          if (winner) {
+            return buildReplayResult(winner);
+          }
+        }
+        throw err;
+      }
     }
 
     let resolvedCreds;
@@ -236,8 +364,9 @@ export class MessagingService {
     }
 
     const reservationKey = `messaging:${idempotencyKey}`;
+    let reservation;
     try {
-      await this.creditLedger.reserveCredits({
+      reservation = await this.creditLedger.reserveCredits({
         organizationId: params.organizationId,
         workspaceId: params.workspaceId,
         idempotencyKey: reservationKey,
@@ -252,8 +381,9 @@ export class MessagingService {
       throw err;
     }
 
+    let receipt: StoredDeliveryReceipt;
     try {
-      const receipt = await this.store.createDeliveryReceipt({
+      receipt = await this.store.createDeliveryReceipt({
         workspaceId: params.workspaceId,
         organizationId: params.organizationId,
         contactId: contact.id,
@@ -266,7 +396,27 @@ export class MessagingService {
         creditReservationKey: reservationKey,
         byokBypass: resolvedCreds.isByok,
       });
+    } catch (err) {
+      if (isDuplicateReceiptError(err)) {
+        const winner = await this.store.findReceiptByIdempotencyKey(
+          params.workspaceId,
+          idempotencyKey
+        );
+        if (winner) {
+          return buildReplayResult(winner);
+        }
+      }
+      if (!reservation.idempotentReplay) {
+        await this.creditLedger.refundReservation(
+          reservationKey,
+          'Failed to create delivery receipt',
+          params.organizationId
+        );
+      }
+      throw err;
+    }
 
+    try {
       await this.enqueueOutbox({
         workspaceId: params.workspaceId,
         organizationId: params.organizationId,
@@ -279,14 +429,17 @@ export class MessagingService {
           workspaceId: params.workspaceId,
           organizationId: params.organizationId,
           contactId: contact.id,
+          country: contact.country,
           channel: parsed.channel,
           provider,
           to: parsed.channel === 'email' ? contact.email : contact.phone,
+          from: resolvedCreds.secrets.fromEmail ?? resolvedCreds.secrets.from ?? parsed.from,
+          senderHeader: resolvedCreds.secrets.senderHeader ?? parsed.senderHeader,
           subject: parsed.subject,
           body: parsed.body,
           templateName: parsed.templateName,
           dltTemplateId: parsed.dltTemplateId,
-          dltEntityId: wsConfig.dltEntityId,
+          dltEntityId: wsConfig.dltEntityId ?? resolvedCreds.secrets.dltEntityId,
           replyToToken: parsed.replyToToken,
           creditReservationKey: reservationKey,
           idempotencyKey,
@@ -299,6 +452,12 @@ export class MessagingService {
         decision,
       };
     } catch (err) {
+      const errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 1900);
+      await this.store.updateReceipt(params.workspaceId, receipt.id, {
+        status: 'FAILED',
+        errorCode: 'OUTBOX_ENQUEUE_FAILED',
+        errorMessage,
+      });
       await this.creditLedger.refundReservation(
         reservationKey,
         'Failed to enqueue messaging dispatch',

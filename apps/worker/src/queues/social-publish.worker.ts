@@ -83,9 +83,27 @@ export interface DispatchOutcome {
   targetResults: SocialTargetResult[];
 }
 
+export interface PersistedSocialTargetSnapshot {
+  provider: string;
+  integrationId: string;
+  status: 'PENDING' | 'DISPATCHING' | 'PUBLISHED' | 'FAILED' | 'DELIVERY_UNKNOWN';
+  externalPostId?: string;
+  reconciliationRequired?: boolean;
+}
+
+export interface PersistedSocialPostSnapshot {
+  state?: PublicationState;
+  reconciliationRequired?: boolean;
+  targets?: PersistedSocialTargetSnapshot[];
+}
+
 export interface SocialPublishRepo {
   acquireLease?(postId: string, leaseToken: string, ttlMs: number): Promise<boolean>;
   releaseLease?(postId: string, leaseToken: string): Promise<void>;
+  getPostSnapshot?(
+    workspaceId: string,
+    postId: string
+  ): Promise<PersistedSocialPostSnapshot | null>;
   markDispatching?(workspaceId: string, postId: string, leaseToken: string): Promise<void>;
   saveOutcome?(workspaceId: string, postId: string, outcome: DispatchOutcome): Promise<void>;
 }
@@ -188,6 +206,50 @@ function classifyOutcomeState(
   return { nextState: 'FAILED', reconciliationRequired: false };
 }
 
+async function saveOutcomeWithRetry(
+  repo: SocialPublishRepo | undefined,
+  workspaceId: string,
+  postId: string,
+  outcome: DispatchOutcome,
+  maxAttempts = 3
+): Promise<void> {
+  if (!repo?.saveOutcome) return;
+
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await repo.saveOutcome(workspaceId, postId, outcome);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, attempt * 25));
+      }
+    }
+  }
+
+  const hasPublishedOrUnknown = outcome.targetResults.some(
+    (r) => r.status === 'PUBLISHED' || r.status === 'DELIVERY_UNKNOWN'
+  );
+
+  console.error(
+    JSON.stringify({
+      level: 'error',
+      event: 'social_publish.save_outcome_failed',
+      workspaceId,
+      postId,
+      nextState: outcome.nextState,
+      reconciliationRequired: outcome.reconciliationRequired,
+      targetResults: outcome.targetResults,
+      error: lastErr instanceof Error ? lastErr.message : String(lastErr),
+    })
+  );
+
+  if (!hasPublishedOrUnknown) {
+    throw lastErr;
+  }
+}
+
 /**
  * Executes a social publication job under a per-post Redis lease lock and computes a
  * truthful aggregate PublicationState without ever fabricating PUBLISHED states.
@@ -214,10 +276,42 @@ export async function executeSocialDispatchJob(
   }
 
   try {
+    const snapshot = await repo?.getPostSnapshot?.(jobData.workspaceId, jobData.postId);
+    if (snapshot?.reconciliationRequired) {
+      throw new Error(
+        `Refusing blind re-dispatch for post ${jobData.postId}: persisted reconciliation required`
+      );
+    }
+    const targetReconciliation = snapshot?.targets?.some(
+      (t) => t.reconciliationRequired === true || t.status === 'DELIVERY_UNKNOWN'
+    );
+    if (targetReconciliation) {
+      throw new Error(
+        `Refusing blind re-dispatch for post ${jobData.postId}: target reconciliation required`
+      );
+    }
+
     await repo?.markDispatching?.(jobData.workspaceId, jobData.postId, leaseToken);
 
     const targetResults: SocialTargetResult[] = [];
     for (const target of jobData.targets) {
+      const persistedTarget = snapshot?.targets?.find(
+        (t) => t.provider === target.provider && t.integrationId === target.integrationId
+      );
+      const persistedExternalId =
+        typeof persistedTarget?.externalPostId === 'string'
+          ? persistedTarget.externalPostId.trim()
+          : '';
+      if (persistedTarget?.status === 'PUBLISHED' && persistedExternalId) {
+        targetResults.push({
+          provider: target.provider,
+          integrationId: target.integrationId,
+          status: 'PUBLISHED',
+          externalPostId: persistedExternalId,
+        });
+        continue;
+      }
+
       const adapter = adapters[target.provider];
       if (!adapter) {
         targetResults.push({
@@ -279,7 +373,7 @@ export async function executeSocialDispatchJob(
       targetResults,
     };
 
-    await repo?.saveOutcome?.(jobData.workspaceId, jobData.postId, outcome);
+    await saveOutcomeWithRetry(repo, jobData.workspaceId, jobData.postId, outcome);
     return outcome;
   } finally {
     if (leaseAcquired && repo?.releaseLease) {

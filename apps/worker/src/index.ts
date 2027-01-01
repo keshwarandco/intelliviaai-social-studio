@@ -9,7 +9,10 @@ import {
 import {
   createOmnichannelDispatchWorker,
   OMNICHANNEL_DISPATCH_QUEUE,
+  type CreditLedgerLike,
+  type DeliveryReceiptRecord,
   type DirectMessageDepsObject,
+  type PreflightFn,
 } from './queues/omnichannel-dispatch.worker.js';
 import {
   createRedisLeaseManager,
@@ -18,6 +21,20 @@ import {
   type SocialAdapterRegistry,
   type SocialPublishRepo,
 } from './queues/social-publish.worker.js';
+import type { FetchLike } from './providers/http-client.js';
+import {
+  createDefaultMessagingAdapters,
+  createDefaultSocialAdapters,
+  createDefaultWorkerDeps,
+  type MessagingCredentialResolver,
+} from './providers/registry.js';
+
+export {
+  createDefaultMessagingAdapters,
+  createDefaultSocialAdapters,
+  createDefaultWorkerDeps,
+  type MessagingCredentialResolver,
+};
 
 export const WORKER_PACKAGE_NAME = '@intellivia/worker';
 export const BULLMQ_PREFIX = 'intellivia';
@@ -105,6 +122,11 @@ export interface WorkerRuntimeOptions {
   socialRepo?: SocialPublishRepo;
   messagingDeps?: DirectMessageDepsObject;
   outboxStore?: OutboxStore;
+  fetchImpl?: FetchLike;
+  resolveMessagingCredentials?: MessagingCredentialResolver;
+  messagingPreflight?: PreflightFn;
+  creditLedger?: CreditLedgerLike;
+  saveDeliveryReceipt?: (receipt: DeliveryReceiptRecord) => Promise<void>;
 }
 
 export interface WorkerRuntimeHandle {
@@ -156,20 +178,20 @@ export async function bootWorkerRuntime(
     connection,
     concurrency: env.WORKER_CONCURRENCY,
     prefix: BULLMQ_PREFIX,
-    adapters: options.socialAdapters ?? {},
+    adapters: options.socialAdapters ?? createDefaultSocialAdapters({ fetchImpl: options.fetchImpl }),
     repo: socialRepo,
   });
 
-  const defaultMessagingDeps: DirectMessageDepsObject = options.messagingDeps ?? {
-    preflight: () => ({
-      allowed: false,
-      code: 'WORKER_MISCONFIGURED',
-      reason: 'Messaging preflight/sender dependencies are not wired',
-    }),
-    send: async () => {
-      throw new Error('Messaging sender is not wired');
-    },
-  };
+  const defaultMessagingDeps: DirectMessageDepsObject =
+    options.messagingDeps ??
+    createDefaultWorkerDeps({
+      fetchImpl: options.fetchImpl,
+      rawEnv: options.rawEnv,
+      resolveMessagingCredentials: options.resolveMessagingCredentials,
+      messagingPreflight: options.messagingPreflight,
+      creditLedger: options.creditLedger,
+      saveDeliveryReceipt: options.saveDeliveryReceipt,
+    });
 
   const messagingWorker = createOmnichannelDispatchWorker({
     connection,

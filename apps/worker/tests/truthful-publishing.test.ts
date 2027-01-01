@@ -14,7 +14,14 @@ import { WhatsAppCloudAdapter } from '../src/providers/whatsapp-cloud.adapter.js
 import { EmailAdapter, buildInboundReplyToAddress } from '../src/providers/email.adapter.js';
 import { TwilioSmsAdapter } from '../src/providers/twilio-sms.adapter.js';
 import { DltSmsAdapter } from '../src/providers/dlt-sms.adapter.js';
-import { parseWorkerEnv, assertRedisNoEviction, BULLMQ_PREFIX } from '../src/index.js';
+import { executeProviderRequest } from '../src/providers/http-client.js';
+import {
+  parseWorkerEnv,
+  assertRedisNoEviction,
+  BULLMQ_PREFIX,
+  createDefaultSocialAdapters,
+  createDefaultWorkerDeps,
+} from '../src/index.js';
 
 describe('Truthful social publication & direct message execution', () => {
   it('marks DELIVERY_UNKNOWN on network timeout and PARTIAL when Meta succeeds but IG fails', async () => {
@@ -461,5 +468,229 @@ describe('OutboxPoller, 9 provider adapters, and Lightsail boot guard', () => {
         config: async () => ['maxmemory-policy', 'noeviction'],
       })
     ).resolves.toBeUndefined();
+  });
+
+  it('does NOT refund credit or overwrite SENT receipt when post-send settleCredit or saveReceipt throws', async () => {
+    const refundCredit = vi.fn().mockResolvedValue(undefined);
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const receipt = await executeDirectMessageJob(
+      {
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        channel: 'email',
+        contactId: 'c1',
+        idempotencyKey: 'msg-post-send-1',
+      },
+      {
+        preflight: () => ({ allowed: true }),
+        send: vi.fn().mockResolvedValue({ externalMessageId: 're_sent_1', provider: 'resend_email' }),
+        settleCredit: vi.fn().mockRejectedValue(new Error('Ledger settle timeout')),
+        saveReceipt: vi.fn().mockRejectedValue(new Error('Mongo saveReceipt timeout')),
+        refundCredit,
+      }
+    );
+
+    expect(receipt.status).toBe('SENT');
+    expect(receipt.externalMessageId).toBe('re_sent_1');
+    expect(refundCredit).not.toHaveBeenCalled();
+    expect(consoleSpy).toHaveBeenCalled();
+    consoleSpy.mockRestore();
+  });
+
+  it('preserves raw HTML/text body on non-JSON HTTP 502/503 responses in executeProviderRequest', async () => {
+    const htmlBody = '<html><body><h1>502 Bad Gateway</h1>upstream nginx error</body></html>';
+    const htmlFetch = vi.fn().mockImplementation(async () => new Response(htmlBody, {
+      status: 502,
+      headers: { 'content-type': 'text/html' },
+    }));
+
+    await expect(
+      executeProviderRequest({
+        provider: 'meta_fb',
+        url: 'https://graph.facebook.com/v21.0/pg1/feed',
+        body: { message: 'hello' },
+        fetchImpl: htmlFetch,
+      })
+    ).rejects.toThrow(/502 Bad Gateway/);
+  });
+
+  it('skips already-PUBLISHED targets, halts on persisted reconciliationRequired, and bounded-retries saveOutcome', async () => {
+    const fbPublish = vi.fn();
+    const igPublish = vi.fn().mockResolvedValue({ externalPostId: 'ig_222' });
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    // 1. Skip already-PUBLISHED target and only publish remaining PENDING/FAILED target
+    const retryOutcome = await executeSocialDispatchJob(
+      {
+        postId: 'p-retry',
+        workspaceId: 'ws1',
+        targets: [
+          { provider: 'meta_fb', integrationId: 'i-fb' },
+          { provider: 'meta_ig', integrationId: 'i-ig' },
+        ],
+        leaseToken: 'lease-r1',
+      },
+      {
+        meta_fb: { publish: fbPublish },
+        meta_ig: { publish: igPublish },
+      },
+      {
+        getPostSnapshot: async () => ({
+          state: 'PARTIAL',
+          reconciliationRequired: false,
+          targets: [
+            {
+              provider: 'meta_fb',
+              integrationId: 'i-fb',
+              status: 'PUBLISHED',
+              externalPostId: 'fb_existing_111',
+            },
+            {
+              provider: 'meta_ig',
+              integrationId: 'i-ig',
+              status: 'FAILED',
+            },
+          ],
+        }),
+        saveOutcome: vi
+          .fn()
+          .mockRejectedValueOnce(new Error('Transient DB blip'))
+          .mockResolvedValueOnce(undefined),
+      }
+    );
+
+    expect(fbPublish).not.toHaveBeenCalled();
+    expect(igPublish).toHaveBeenCalledTimes(1);
+    expect(retryOutcome.nextState).toBe('PUBLISHED');
+    expect(retryOutcome.targetResults[0]).toMatchObject({
+      provider: 'meta_fb',
+      status: 'PUBLISHED',
+      externalPostId: 'fb_existing_111',
+    });
+    expect(retryOutcome.targetResults[1]).toMatchObject({
+      provider: 'meta_ig',
+      status: 'PUBLISHED',
+      externalPostId: 'ig_222',
+    });
+
+    // 2. Refuse when persisted snapshot has reconciliationRequired: true
+    await expect(
+      executeSocialDispatchJob(
+        {
+          postId: 'p-recon',
+          workspaceId: 'ws1',
+          targets: [{ provider: 'meta_fb', integrationId: 'i-fb' }],
+        },
+        { meta_fb: { publish: fbPublish } },
+        {
+          getPostSnapshot: async () => ({
+            state: 'DELIVERY_UNKNOWN',
+            reconciliationRequired: true,
+            targets: [
+              {
+                provider: 'meta_fb',
+                integrationId: 'i-fb',
+                status: 'DELIVERY_UNKNOWN',
+                reconciliationRequired: true,
+              },
+            ],
+          }),
+        }
+      )
+    ).rejects.toThrow(/reconciliation required/i);
+    expect(fbPublish).not.toHaveBeenCalled();
+    consoleSpy.mockRestore();
+  });
+
+  it('awaits in-flight pollOnce() during OutboxPoller.stop()', async () => {
+    let resolvePoll!: () => void;
+    const pollGate = new Promise<void>((resolve) => {
+      resolvePoll = resolve;
+    });
+
+    const store: OutboxStore = {
+      async findDuePending() {
+        await pollGate;
+        return [];
+      },
+      async markDispatched() {},
+      async markRetryOrFailed() {},
+    };
+
+    const poller = new OutboxPoller({
+      store,
+      queues: {
+        'social-publish': { add: vi.fn() },
+        'omnichannel-dispatch': { add: vi.fn() },
+      },
+    });
+
+    const pollPromise = poller.pollOnce();
+    let stopResolved = false;
+    const stopPromise = poller.stop().then(() => {
+      stopResolved = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopResolved).toBe(false);
+
+    resolvePoll();
+    await Promise.all([pollPromise, stopPromise]);
+    expect(stopResolved).toBe(true);
+  });
+
+  it('wires real default social & messaging adapters without WORKER_MISCONFIGURED stub', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes('resend.com')) {
+        return new Response(JSON.stringify({ id: 're_wired_1' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ id: 'fb_wired_1' }), { status: 200 });
+    });
+
+    const socialAdapters = createDefaultSocialAdapters({ fetchImpl: fetchMock as unknown as typeof fetch });
+    expect(Object.keys(socialAdapters)).toEqual(
+      expect.arrayContaining([
+        'meta_fb',
+        'meta_ig',
+        'meta_threads',
+        'linkedin',
+        'google_business',
+        'youtube',
+        'x_twitter',
+      ])
+    );
+
+    const fbRes = await socialAdapters.meta_fb.publish({
+      postId: 'p1',
+      workspaceId: 'ws1',
+      provider: 'meta_fb',
+      integrationId: 'i1',
+      caption: 'Hello',
+      mediaUrls: [],
+      credentials: { accessToken: 'tok', pageId: 'pg1' },
+    });
+    expect(fbRes.externalPostId).toBe('fb_wired_1');
+
+    const deps = createDefaultWorkerDeps({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      resolveMessagingCredentials: async () => ({ apiKey: 're_key', fromEmail: 'hi@brand.com' }),
+    });
+    const dmReceipt = await executeDirectMessageJob(
+      {
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        channel: 'email',
+        provider: 'resend_email',
+        contactId: 'c1',
+        to: 'user@example.com',
+        subject: 'Wired test',
+        body: 'Body',
+        idempotencyKey: 'wired-dm-1',
+      },
+      deps
+    );
+    expect(dmReceipt.status).toBe('SENT');
+    expect(dmReceipt.externalMessageId).toBe('re_wired_1');
   });
 });

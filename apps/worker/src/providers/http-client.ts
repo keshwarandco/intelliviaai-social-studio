@@ -77,13 +77,24 @@ export async function executeProviderRequest<T = Record<string, unknown>>(
     clearTimeout(timer);
   }
 
+  let rawText = '';
   let parsed: unknown = {};
-  try {
-    parsed = await response.json();
-  } catch {
+  if (typeof response.text === 'function') {
     try {
-      const text = await response.text();
-      parsed = text ? { message: text } : {};
+      rawText = await response.text();
+    } catch {
+      rawText = '';
+    }
+    if (rawText.trim().length > 0) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { message: rawText };
+      }
+    }
+  } else if (typeof response.json === 'function') {
+    try {
+      parsed = await response.json();
     } catch {
       parsed = {};
     }

@@ -1,5 +1,5 @@
 import { Worker, type ConnectionOptions, type Job } from 'bullmq';
-import type { DirectChannel } from '@intellivia/shared';
+import type { DirectChannel, TargetCountry } from '@intellivia/shared';
 
 export const OMNICHANNEL_DISPATCH_QUEUE = 'omnichannel-dispatch';
 
@@ -12,7 +12,10 @@ export interface DirectMessageJobData {
   channel: DirectChannel;
   provider?: string;
   contactId: string;
+  country?: TargetCountry;
   to?: string;
+  from?: string;
+  senderHeader?: string;
   subject?: string;
   body?: string;
   templateName?: string;
@@ -21,6 +24,7 @@ export interface DirectMessageJobData {
   replyToToken?: string;
   idempotencyKey?: string;
   creditReservationKey?: string;
+  credentials?: Record<string, string>;
 }
 
 export interface ComplianceDecisionLike {
@@ -202,36 +206,9 @@ export async function executeDirectMessageJob(
     return receipt;
   }
 
+  let sendResult: DirectMessageSendResult;
   try {
-    const sendResult = await deps.send(jobData);
-    const externalMessageId =
-      typeof sendResult?.externalMessageId === 'string'
-        ? sendResult.externalMessageId.trim()
-        : '';
-
-    if (!externalMessageId) {
-      const errorMessage = 'Provider did not return a non-empty externalMessageId';
-      await refundOnce(errorMessage);
-      const failedReceipt: DeliveryReceiptRecord = {
-        ...baseReceipt,
-        status: 'FAILED',
-        errorCode: 'MISSING_EXTERNAL_MESSAGE_ID',
-        errorMessage,
-      };
-      await deps.saveReceipt?.(failedReceipt);
-      return failedReceipt;
-    }
-
-    await deps.settleCredit?.(reservationKey, jobData.organizationId);
-    const sentReceipt: DeliveryReceiptRecord = {
-      ...baseReceipt,
-      provider: sendResult.provider?.trim() || provider,
-      status: 'SENT',
-      externalMessageId,
-      sentAt: new Date(),
-    };
-    await deps.saveReceipt?.(sentReceipt);
-    return sentReceipt;
+    sendResult = await deps.send(jobData);
   } catch (err) {
     const errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 1900);
     const errorCode =
@@ -249,6 +226,71 @@ export async function executeDirectMessageJob(
     await deps.saveReceipt?.(failedReceipt);
     return failedReceipt;
   }
+
+  const externalMessageId =
+    typeof sendResult?.externalMessageId === 'string'
+      ? sendResult.externalMessageId.trim()
+      : '';
+
+  if (!externalMessageId) {
+    const errorMessage = 'Provider did not return a non-empty externalMessageId';
+    await refundOnce(errorMessage);
+    const failedReceipt: DeliveryReceiptRecord = {
+      ...baseReceipt,
+      status: 'FAILED',
+      errorCode: 'MISSING_EXTERNAL_MESSAGE_ID',
+      errorMessage,
+    };
+    await deps.saveReceipt?.(failedReceipt);
+    return failedReceipt;
+  }
+
+  if (deps.settleCredit) {
+    try {
+      await deps.settleCredit(reservationKey, jobData.organizationId);
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'omnichannel_dispatch.post_send_settle_failed',
+          workspaceId: jobData.workspaceId,
+          organizationId: jobData.organizationId,
+          receiptId: jobData.receiptId,
+          reservationKey,
+          externalMessageId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }
+
+  const sentReceipt: DeliveryReceiptRecord = {
+    ...baseReceipt,
+    provider: sendResult.provider?.trim() || provider,
+    status: 'SENT',
+    externalMessageId,
+    sentAt: new Date(),
+  };
+
+  if (deps.saveReceipt) {
+    try {
+      await deps.saveReceipt(sentReceipt);
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'omnichannel_dispatch.post_send_save_receipt_failed',
+          workspaceId: jobData.workspaceId,
+          organizationId: jobData.organizationId,
+          receiptId: jobData.receiptId,
+          externalMessageId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }
+
+  return sentReceipt;
 }
 
 export function createOmnichannelDispatchWorker(options: {

@@ -53,6 +53,12 @@ export interface SocialPostStore {
     postId: string,
     patch: Partial<Omit<StoredSocialPost, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'>>
   ): Promise<StoredSocialPost | null>;
+  updateByIdIfState(
+    workspaceId: string,
+    postId: string,
+    expectedState: PublicationState,
+    patch: Partial<Omit<StoredSocialPost, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'>>
+  ): Promise<StoredSocialPost | null>;
 }
 
 type LeanSocialPost = SocialPostDoc & { _id: { toHexString(): string } };
@@ -143,6 +149,21 @@ export class MongoSocialPostStore implements SocialPostStore {
     ).lean();
     return updated ? mapMongoSocialPost(updated) : null;
   }
+
+  async updateByIdIfState(
+    workspaceId: string,
+    postId: string,
+    expectedState: PublicationState,
+    patch: Partial<Omit<StoredSocialPost, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'>>
+  ): Promise<StoredSocialPost | null> {
+    if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(postId)) return null;
+    const updated = await SocialPostModel.findOneAndUpdate(
+      { workspaceId, _id: postId, state: expectedState },
+      { $set: patch },
+      { new: true }
+    ).lean();
+    return updated ? mapMongoSocialPost(updated) : null;
+  }
 }
 
 export class InMemorySocialPostStore implements SocialPostStore {
@@ -194,5 +215,18 @@ export class InMemorySocialPostStore implements SocialPostStore {
     };
     this.items.set(postId, updated);
     return { ...updated, targets: updated.targets.map((t) => ({ ...t })) };
+  }
+
+  async updateByIdIfState(
+    workspaceId: string,
+    postId: string,
+    expectedState: PublicationState,
+    patch: Partial<Omit<StoredSocialPost, 'id' | 'workspaceId' | 'createdAt' | 'updatedAt'>>
+  ): Promise<StoredSocialPost | null> {
+    const existing = this.items.get(postId);
+    if (!existing || existing.workspaceId !== workspaceId || existing.state !== expectedState) {
+      return null;
+    }
+    return this.updateById(workspaceId, postId, patch);
   }
 }
