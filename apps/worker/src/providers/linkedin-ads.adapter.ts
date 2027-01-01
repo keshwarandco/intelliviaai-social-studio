@@ -70,7 +70,10 @@ export class LinkedInAdsAdapter implements AdPlatformAdapter {
     await executeProviderRequest({
       provider: 'linkedin_ads',
       url: `${this.baseUrl}/adAccounts/${encodeURIComponent(accountUrn)}/adCampaigns/${encodeURIComponent(input.externalCampaignId.trim())}`,
-      headers: this.buildHeaders(accessToken),
+      headers: {
+        ...this.buildHeaders(accessToken),
+        'X-RestLi-Method': 'PARTIAL_UPDATE',
+      },
       body: { patch: { $set: { status: input.status } } },
       fetchImpl: this.fetchImpl,
     });

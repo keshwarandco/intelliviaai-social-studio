@@ -300,4 +300,129 @@ describe('createMongoWorkerRuntimeDeps wiring', () => {
       { upsert: true, new: true }
     );
   });
+
+  it('merges integration metadata + accountExternalId on CAPI targets and queues durable outbox pause on CPA auto-pause', async () => {
+    const outboxCreateSpy = vi.spyOn(OutboxEventModel, 'findOneAndUpdate').mockReturnValue({
+      lean: async () => ({
+        _id: new mongoose.Types.ObjectId(),
+        workspaceId: new mongoose.Types.ObjectId(),
+      }),
+    } as never);
+    const wsId = new mongoose.Types.ObjectId().toHexString();
+    const orgId = new mongoose.Types.ObjectId().toHexString();
+    const intId = new mongoose.Types.ObjectId();
+    const campId = new mongoose.Types.ObjectId();
+
+    const encryptedGoogle = encryptSecrets(
+      { refreshToken: 'g-refresh', developerToken: 'g-dev' },
+      TEST_VAULT_KEY,
+      buildIntegrationVaultAad(1, wsId, 'google_ads'),
+      1
+    );
+    const googleDoc = {
+      _id: intId,
+      workspaceId: new mongoose.Types.ObjectId(wsId),
+      provider: 'google_ads',
+      authMode: 'byo_app_credentials',
+      isByok: true,
+      accountExternalId: '987-654-3210',
+      status: 'active',
+      encryptedSecrets: encryptedGoogle,
+      configuredSecretKeys: ['refreshToken', 'developerToken'],
+      metadata: { conversionAction: 'ca-from-meta' },
+      scopes: [],
+      healthStatus: 'HEALTHY',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    vi.spyOn(WorkspaceIntegrationModel, 'findOne').mockReturnValue({
+      select: () => ({ lean: async () => googleDoc }),
+      lean: async () => googleDoc,
+    } as never);
+    vi.spyOn(WorkspaceIntegrationModel, 'find').mockReturnValue({
+      select: () => ({ sort: () => ({ lean: async () => [googleDoc] }) }),
+    } as never);
+
+    const { IntegrationsService } = await import('../src/modules/integrations/integrations.service.js');
+    const { createAdsWorkerRuntimeDeps } = await import('../src/worker-ads-runtime.js');
+    const { AdCampaignModel } = await import('../src/models/ad-campaign.model.js');
+
+    const integrationsService = new IntegrationsService({ vaultMasterKey: TEST_VAULT_KEY });
+    const runtimeDeps = createAdsWorkerRuntimeDeps({ integrationsService });
+
+    const gCreds = await (
+      runtimeDeps.conversionsRepo.resolveTargetCredentials as (
+        w: string,
+        p: 'meta_ads' | 'google_ads',
+        t?: { integrationId?: string; customerId?: string; conversionActionId?: string }
+      ) => Promise<Record<string, string> | null>
+    )(wsId, 'google_ads', { integrationId: intId.toHexString() });
+    expect(gCreds).toMatchObject({
+      refreshToken: 'g-refresh',
+      developerToken: 'g-dev',
+      customerId: '987-654-3210',
+      conversionActionId: 'ca-from-meta',
+    });
+
+    vi.spyOn(AdCampaignModel, 'findOne').mockReturnValue({
+      lean: async () => ({
+        _id: campId,
+        workspaceId: new mongoose.Types.ObjectId(wsId),
+        organizationId: new mongoose.Types.ObjectId(orgId),
+        platform: 'meta_ads',
+        name: 'CPA Test',
+        objective: 'LEAD_GENERATION',
+        currency: 'GBP',
+        dailyBudgetMinor: 4000,
+        maxCpaMinor: 1500,
+        targetCountries: ['GB'],
+        status: 'ACTIVE',
+        externalCampaignId: 'ext-cpa-1',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+    } as never);
+    vi.spyOn(AdCampaignModel, 'findOneAndUpdate').mockReturnValue({
+      lean: async () => ({
+        _id: campId,
+        workspaceId: new mongoose.Types.ObjectId(wsId),
+        organizationId: new mongoose.Types.ObjectId(orgId),
+        platform: 'meta_ads',
+        name: 'CPA Test',
+        objective: 'LEAD_GENERATION',
+        currency: 'GBP',
+        dailyBudgetMinor: 4000,
+        maxCpaMinor: 1500,
+        targetCountries: ['GB'],
+        status: 'AUTO_PAUSED_CPA',
+        pauseReason: 'AUTO_PAUSED_CPA',
+        externalCampaignId: 'ext-cpa-1',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+    } as never);
+
+    await runtimeDeps.adsRepo.evaluateAutoPause(wsId, campId.toHexString(), {
+      spendMinor: 3000,
+      impressions: 1000,
+      clicks: 40,
+      conversions: 1,
+      revenueMinor: 0,
+      cpcMinor: 75,
+      cpmMinor: 3000,
+      ctrPercent: 4,
+      cplMinor: 3000,
+      roas: 0,
+    });
+    expect(outboxCreateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: new mongoose.Types.ObjectId(wsId) }),
+      expect.objectContaining({
+        $setOnInsert: expect.objectContaining({
+          eventType: 'ads.campaign.status_update',
+          payload: expect.objectContaining({ targetStatus: 'PAUSED', trigger: 'cpa_guardrail' }),
+        }),
+      }),
+      { upsert: true, new: true }
+    );
+  });
 });

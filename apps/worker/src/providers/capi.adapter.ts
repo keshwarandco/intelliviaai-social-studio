@@ -37,10 +37,11 @@ export class MetaCapiAdapter {
     conversion: ConversionPayload;
     credentials: Record<string, string>;
   }): Promise<{ traceId?: string }> {
-    const pixelId = input.credentials.pixelId?.trim();
-    const accessToken = input.credentials.accessToken?.trim();
+    const pixelId = input.credentials.pixelId?.trim() || input.credentials.metaPixelId?.trim();
+    const accessToken =
+      input.credentials.capiAccessToken?.trim() || input.credentials.accessToken?.trim();
     if (!pixelId || !accessToken) {
-      throw new Error('Meta CAPI requires pixelId and accessToken');
+      throw new Error('Meta CAPI requires pixelId (or metaPixelId) and capiAccessToken/accessToken');
     }
 
     const userData: Record<string, unknown> = {
@@ -86,6 +87,11 @@ export class MetaCapiAdapter {
   }
 }
 
+function formatGoogleAdsDateTime(eventTimeUnix: number): string {
+  const iso = new Date(eventTimeUnix * 1000).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 19)}+00:00`;
+}
+
 /**
  * Google Ads Enhanced Conversions adapter transmitting ONLY SHA-256 hashed identifiers and click IDs.
  */
@@ -98,17 +104,50 @@ export class GoogleEnhancedConversionsAdapter {
     this.baseUrl = (options.baseUrl ?? 'https://googleads.googleapis.com/v18').replace(/\/+$/, '');
   }
 
+  private async resolveBearerToken(creds: Record<string, string>): Promise<string> {
+    const direct = creds.accessToken?.trim();
+    if (direct) return direct;
+    const refreshToken = creds.refreshToken?.trim();
+    const clientId = creds.clientId?.trim();
+    const clientSecret = creds.clientSecret?.trim();
+    if (!refreshToken || !clientId || !clientSecret) {
+      throw new Error(
+        'Google Enhanced Conversions requires accessToken (or refreshToken with clientId and clientSecret)'
+      );
+    }
+    const tokenRes = await executeProviderRequest<{ access_token?: string }>({
+      provider: 'google_oauth',
+      url: 'https://oauth2.googleapis.com/token',
+      isFormUrlEncoded: true,
+      body: {
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: clientId,
+        client_secret: clientSecret,
+      },
+      fetchImpl: this.fetchImpl,
+    });
+    const minted = tokenRes.data.access_token?.trim();
+    if (!minted) {
+      throw new Error('Google OAuth token exchange did not return an access_token');
+    }
+    return minted;
+  }
+
   async sendConversion(input: {
     conversion: ConversionPayload;
     credentials: Record<string, string>;
   }): Promise<{ uploaded: boolean }> {
-    const accessToken = input.credentials.accessToken?.trim();
     const developerToken = input.credentials.developerToken?.trim();
     const rawCustomerId = input.credentials.customerId?.trim();
-    const conversionActionId = input.credentials.conversionActionId?.trim();
-    if (!accessToken || !developerToken || !rawCustomerId || !conversionActionId) {
-      throw new Error('Google Enhanced Conversions requires accessToken, developerToken, customerId, conversionActionId');
+    const conversionActionId =
+      input.credentials.conversionActionId?.trim() || input.credentials.conversionAction?.trim();
+    if (!developerToken || !rawCustomerId || !conversionActionId) {
+      throw new Error(
+        'Google Enhanced Conversions requires developerToken, customerId, conversionActionId'
+      );
     }
+    const accessToken = await this.resolveBearerToken(input.credentials);
     const customerId = rawCustomerId.replace(/[^0-9]/g, '');
 
     const userIdentifiers: Array<Record<string, string>> = [];
@@ -134,7 +173,7 @@ export class GoogleEnhancedConversionsAdapter {
         conversions: [
           {
             conversionAction,
-            conversionDateTime: new Date(input.conversion.eventTimeUnix * 1000).toISOString(),
+            conversionDateTime: formatGoogleAdsDateTime(input.conversion.eventTimeUnix),
             orderId: input.conversion.idempotencyKey,
             ...(input.conversion.gclid ? { gclid: input.conversion.gclid } : {}),
             ...(userIdentifiers.length > 0 ? { userIdentifiers } : {}),

@@ -323,4 +323,155 @@ describe('Phase 2 Paid Ads, CAPI, Hourly Sync & Gated X Analytics', () => {
     expect(adsAdd).toHaveBeenCalledTimes(1);
     expect(capiAdd).toHaveBeenCalledTimes(1);
   });
+
+  it('does not swallow remote CPA pause errors and fails status_update without externalCampaignId cleanly', async () => {
+    const enqueuePauseFallback = vi.fn().mockRejectedValue(new Error('Outbox unavailable'));
+    const pauseRemote = vi.fn().mockRejectedValue(new Error('Meta 429 rate limited'));
+    const syncRes = await executeAdsSyncJob(
+      { workspaceId: 'ws-1', dateKey: '2027-01-01' },
+      {
+        listActiveCampaigns: vi.fn().mockResolvedValue([
+          {
+            id: 'camp-sync-fail',
+            workspaceId: 'ws-1',
+            platform: 'meta_ads',
+            externalCampaignId: 'meta_camp_err',
+            currency: 'GBP',
+            dailyBudgetMinor: 5000,
+            maxCpaMinor: 2000,
+            status: 'ACTIVE',
+          },
+        ]),
+        resolveAdCredentials: vi.fn().mockResolvedValue({ accessToken: 'tok', adAccountId: 'act_1' }),
+        upsertDailyMetrics: vi.fn().mockResolvedValue(undefined),
+        evaluateAutoPause: vi.fn().mockResolvedValue({ paused: true }),
+        enqueuePauseFallback,
+        meta: new MetaAdsAdapter({
+          fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(
+            jsonResponse({ data: [{ spend: '40.00', impressions: '1000', clicks: '50', actions: [{ action_type: 'lead', value: '1' }] }] })
+          ),
+          pauseOverride: pauseRemote,
+        }),
+        google: new GoogleAdsAdapter(),
+        linkedin: new LinkedInAdsAdapter(),
+      }
+    );
+    expect(syncRes.autoPaused).toBe(0);
+    expect(syncRes.errors).toBe(1);
+    expect(enqueuePauseFallback).toHaveBeenCalledTimes(1);
+
+    const launchSpy = vi.fn();
+    const saveOutcome = vi.fn().mockResolvedValue(undefined);
+    const statusErrRes = await executeAdsDispatchJob(
+      {
+        eventType: 'ads.campaign.status_update',
+        workspaceId: 'ws-1',
+        campaignId: 'camp-no-ext',
+        platform: 'meta_ads',
+        targetStatus: 'PAUSED',
+      },
+      {
+        loadCampaign: vi.fn().mockResolvedValue({
+          id: 'camp-no-ext',
+          workspaceId: 'ws-1',
+          platform: 'meta_ads',
+          name: 'Unlaunched',
+          objective: 'LEAD_GENERATION',
+          currency: 'GBP',
+          dailyBudgetMinor: 5000,
+          targetCountries: ['GB'],
+          status: 'ACTIVE',
+        }),
+        resolveAdCredentials: vi.fn().mockResolvedValue({ accessToken: 'tok', adAccountId: 'act_1' }),
+        saveOutcome,
+        meta: {
+          platform: 'meta_ads',
+          launchCampaign: launchSpy,
+          updateStatus: vi.fn(),
+          fetchDailyMetrics: vi.fn(),
+        },
+      }
+    );
+    expect(statusErrRes.status).toBe('FAILED');
+    expect(launchSpy).not.toHaveBeenCalled();
+  });
+
+  it('supports Meta CAPI capiAccessToken/metaPixelId, Google Enhanced Conversions datetime/OAuth/conversionAction, LinkedIn PARTIAL_UPDATE, and partial CAPI errors', async () => {
+    const requests: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
+      requests.push({
+        url: String(url),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: String(init?.body ?? ''),
+      });
+      if (String(url).includes('oauth2.googleapis.com/token')) {
+        return jsonResponse({ access_token: 'minted-google-access-token' });
+      }
+      if (String(url).includes('facebook.com')) {
+        return jsonResponse({ events_received: 1, fbtrace_id: 'fbtrace_capi_alt' });
+      }
+      if (String(url).includes('googleads.googleapis.com')) {
+        return jsonResponse({ error: { message: 'Temporary GAds outage' } }, 503);
+      }
+      return jsonResponse({});
+    });
+
+    const linkedin = new LinkedInAdsAdapter({ fetchImpl: fetchMock });
+    await linkedin.updateStatus({
+      externalCampaignId: 'li_1',
+      status: 'PAUSED',
+      credentials: { accessToken: 'li-tok', sponsoredAccountUrn: 'urn:li:sponsoredAccount:1' },
+    });
+    expect(requests[0]?.headers['X-RestLi-Method']).toBe('PARTIAL_UPDATE');
+
+    const resolveTargetCredentials = vi.fn().mockImplementation(async (_ws, provider) => {
+      if (provider === 'meta_ads') return { capiAccessToken: 'meta-capi-only', metaPixelId: 'pix-meta-2' };
+      return {
+        refreshToken: 'g-refresh-only',
+        clientId: 'g-cid',
+        clientSecret: 'g-csec',
+        developerToken: 'g-dev',
+        customerId: '123456',
+        conversionAction: 'ca-alias',
+      };
+    });
+
+    const saveDeliveryOutcome = vi.fn().mockResolvedValue(undefined);
+    const capiRes = await executeCapiDispatchJob(
+      {
+        workspaceId: 'ws-1',
+        conversionId: 'conv-partial',
+        destinationTargets: [
+          { destination: 'meta_capi', integrationId: 'int-meta', pixelId: 'pix-meta-2' },
+          { destination: 'google_enhanced_conversions', integrationId: 'int-g', customerId: '123456', conversionActionId: 'ca-alias' },
+        ],
+      },
+      {
+        loadConversion: vi.fn().mockResolvedValue({
+          id: 'conv-partial',
+          workspaceId: 'ws-1',
+          idempotencyKey: 'capi:partial-1',
+          eventName: 'Purchase',
+          eventTimeUnix: 1798800000,
+          hashedUserData: { em: 'b4c9a289323b21a01c3e940f150eb9b8c542587f1abfd8f0e1cc1ffc5e475514' },
+        }),
+        resolveTargetCredentials,
+        saveDeliveryOutcome,
+        metaCapi: new MetaCapiAdapter({ fetchImpl: fetchMock }),
+        googleEnhanced: new GoogleEnhancedConversionsAdapter({ fetchImpl: fetchMock }),
+      }
+    );
+
+    expect(capiRes.status).toBe('failed');
+    expect(capiRes.deliveredTargets).toEqual(['meta_capi']);
+    expect(capiRes.metaTraceId).toBe('fbtrace_capi_alt');
+    expect(resolveTargetCredentials).toHaveBeenCalledWith(
+      'ws-1',
+      'meta_ads',
+      expect.objectContaining({ integrationId: 'int-meta', pixelId: 'pix-meta-2' })
+    );
+    const googleReq = requests.find((r) => r.url.includes('uploadClickConversions'));
+    expect(googleReq?.body).toMatch(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\+00:00/);
+    expect(googleReq?.body).not.toMatch(/Z"/);
+  });
 });

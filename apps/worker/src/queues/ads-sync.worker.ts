@@ -46,6 +46,7 @@ export interface AdsSyncDeps {
     campaignId: string,
     metrics: ComputedAdMetrics
   ) => Promise<{ paused: boolean }>;
+  enqueuePauseFallback?: (campaign: ActiveSyncCampaign) => Promise<void>;
   meta?: AdPlatformAdapter;
   google?: AdPlatformAdapter;
   linkedin?: AdPlatformAdapter;
@@ -108,14 +109,25 @@ export async function executeAdsSyncJob(
 
       const pauseRes = await deps.evaluateAutoPause(campaign.workspaceId, campaign.id, metrics);
       if (pauseRes.paused) {
-        await adapter
-          .updateStatus({
+        try {
+          await adapter.updateStatus({
             externalCampaignId: campaign.externalCampaignId,
             status: 'PAUSED',
             credentials: creds,
-          })
-          .catch(() => undefined);
-        autoPaused += 1;
+          });
+          autoPaused += 1;
+        } catch {
+          if (deps.enqueuePauseFallback) {
+            try {
+              await deps.enqueuePauseFallback(campaign);
+              autoPaused += 1;
+            } catch {
+              errors += 1;
+            }
+          } else {
+            errors += 1;
+          }
+        }
       }
     } catch {
       errors += 1;

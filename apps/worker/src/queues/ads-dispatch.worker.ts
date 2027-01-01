@@ -94,7 +94,10 @@ export async function executeAdsDispatchJob(
       throw new Error(`Missing active credentials for ${campaign.platform}`);
     }
 
-    if (data.eventType === 'ads.campaign.status_update' && campaign.externalCampaignId) {
+    if (data.eventType === 'ads.campaign.status_update') {
+      if (!campaign.externalCampaignId) {
+        throw new Error('Cannot update ad campaign status without externalCampaignId');
+      }
       const targetStatus = data.targetStatus ?? 'PAUSED';
       const updated = await adapter.updateStatus({
         externalCampaignId: campaign.externalCampaignId,

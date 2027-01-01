@@ -8,10 +8,19 @@ import {
 
 export const CAPI_DISPATCH_QUEUE = 'capi-dispatch';
 
+export interface CapiTargetHint {
+  destination?: CapiDestination;
+  integrationId?: string;
+  pixelId?: string;
+  customerId?: string;
+  conversionActionId?: string;
+}
+
 export interface CapiDispatchJobData {
   workspaceId: string;
   conversionId: string;
   targets?: CapiDestination[];
+  destinationTargets?: CapiTargetHint[];
 }
 
 export interface StoredConversionPayload {
@@ -44,7 +53,8 @@ export interface CapiDispatchDeps {
   ) => Promise<StoredConversionPayload | null>;
   resolveTargetCredentials: (
     workspaceId: string,
-    provider: 'meta_ads' | 'google_ads'
+    provider: 'meta_ads' | 'google_ads',
+    target?: CapiTargetHint
   ) => Promise<Record<string, string> | null>;
   saveDeliveryOutcome: (
     workspaceId: string,
@@ -74,7 +84,13 @@ export async function executeCapiDispatchJob(
     return out;
   }
 
-  const targets = data.targets?.length ? data.targets : conv.destinations ?? [];
+  const targetHints = data.destinationTargets ?? [];
+  const targets =
+    data.targets?.length
+      ? data.targets
+      : targetHints.length > 0
+        ? targetHints.map((t) => t.destination).filter((d): d is CapiDestination => Boolean(d))
+        : conv.destinations ?? [];
   const metaCapi = deps.metaCapi ?? new MetaCapiAdapter();
   const googleEnhanced = deps.googleEnhanced ?? new GoogleEnhancedConversionsAdapter();
   const deliveredTargets: CapiDestination[] = [];
@@ -84,7 +100,8 @@ export async function executeCapiDispatchJob(
   for (const target of targets) {
     try {
       const provider = target === 'meta_capi' ? 'meta_ads' : 'google_ads';
-      const creds = await deps.resolveTargetCredentials(conv.workspaceId, provider);
+      const hint = targetHints.find((item) => item.destination === target);
+      const creds = await deps.resolveTargetCredentials(conv.workspaceId, provider, hint);
       if (!creds) {
         errors.push(`${target}: missing ${provider} credentials`);
         continue;
@@ -122,7 +139,13 @@ export function createCapiDispatchWorker(options: {
 }): Worker {
   return new Worker<CapiDispatchJobData>(
     CAPI_DISPATCH_QUEUE,
-    async (job: Job<CapiDispatchJobData>) => executeCapiDispatchJob(job.data, options.deps),
+    async (job: Job<CapiDispatchJobData>) => {
+      const res = await executeCapiDispatchJob(job.data, options.deps);
+      if (res.status === 'failed' && res.deliveredTargets.length > 0) {
+        throw new Error(res.errorMessage ?? 'Partial CAPI delivery failure');
+      }
+      return res;
+    },
     {
       connection: options.connection,
       concurrency: options.concurrency,

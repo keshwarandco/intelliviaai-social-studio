@@ -348,7 +348,7 @@ export async function createMongoWorkerRuntimeDeps(
     );
   };
 
-  const { adsRepo, conversionsRepo } = createAdsWorkerRuntimeDeps({ integrationsService });
+  const { adsRepo, conversionsRepo } = createAdsWorkerRuntimeDeps({ integrationsService, rawEnv });
 
   return {
     outboxStore: createMongoOutboxStore(),

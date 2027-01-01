@@ -12,6 +12,7 @@ import {
   ConversionEventModel,
   type HashedUserDataDoc,
 } from './models/conversion-event.model.js';
+import { enqueueOutboxEvent } from './models/outbox-event.model.js';
 import {
   INTEGRATION_PROVIDERS,
   type IntegrationProvider,
@@ -36,13 +37,7 @@ export interface WorkerAdsDispatchOutcome {
   lastSyncError?: string;
 }
 
-export interface WorkerDailyMetricInput {
-  workspaceId: string;
-  adCampaignId: string;
-  platform: AdPlatform;
-  externalCampaignId: string;
-  currency: SupportedCurrency;
-  dateKey: string;
+export interface WorkerDailyMetricsCore {
   spendMinor: number;
   impressions: number;
   clicks: number;
@@ -53,6 +48,15 @@ export interface WorkerDailyMetricInput {
   ctrPercent: number;
   cplMinor: number;
   roas: number;
+}
+
+export interface WorkerDailyMetricInput extends WorkerDailyMetricsCore {
+  workspaceId: string;
+  adCampaignId: string;
+  platform: AdPlatform;
+  externalCampaignId: string;
+  currency: SupportedCurrency;
+  dateKey: string;
 }
 
 export interface WorkerAdsRepo {
@@ -69,16 +73,8 @@ export interface WorkerAdsRepo {
     status: string;
     externalCampaignId?: string;
   } | null>;
-  resolveAdCredentials: (
-    workspaceId: string,
-    platform: AdPlatform,
-    integrationId?: string
-  ) => Promise<Record<string, string> | null>;
-  saveOutcome: (
-    workspaceId: string,
-    campaignId: string,
-    outcome: WorkerAdsDispatchOutcome
-  ) => Promise<void>;
+  resolveAdCredentials: (workspaceId: string, platform: AdPlatform, integrationId?: string) => Promise<Record<string, string> | null>;
+  saveOutcome: (workspaceId: string, campaignId: string, outcome: WorkerAdsDispatchOutcome) => Promise<void>;
   listActiveCampaigns: (workspaceId?: string) => Promise<Array<{
     id: string;
     workspaceId: string;
@@ -91,14 +87,15 @@ export interface WorkerAdsRepo {
     status: string;
   }>>;
   upsertDailyMetrics: (metric: WorkerDailyMetricInput) => Promise<void>;
-  evaluateAutoPause: (
-    workspaceId: string,
-    campaignId: string,
-    metrics: Pick<
-      WorkerDailyMetricInput,
-      'spendMinor' | 'impressions' | 'clicks' | 'conversions' | 'revenueMinor' | 'cpcMinor' | 'cpmMinor' | 'ctrPercent' | 'cplMinor' | 'roas'
-    >
-  ) => Promise<{ paused: boolean }>;
+  evaluateAutoPause: (workspaceId: string, campaignId: string, metrics: WorkerDailyMetricsCore) => Promise<{ paused: boolean }>;
+  enqueuePauseFallback?: (campaign: { id: string; workspaceId: string; platform: AdPlatform; integrationId?: string; externalCampaignId?: string }) => Promise<void>;
+}
+
+export interface CapiTargetResolveHint {
+  integrationId?: string;
+  pixelId?: string;
+  customerId?: string;
+  conversionActionId?: string;
 }
 
 export interface WorkerConversionsRepo {
@@ -119,7 +116,8 @@ export interface WorkerConversionsRepo {
   } | null>;
   resolveTargetCredentials: (
     workspaceId: string,
-    provider: 'meta_ads' | 'google_ads'
+    provider: 'meta_ads' | 'google_ads',
+    target?: CapiTargetResolveHint
   ) => Promise<Record<string, string> | null>;
   saveDeliveryOutcome: (
     workspaceId: string,
@@ -139,16 +137,17 @@ export interface WorkerConversionsRepo {
  */
 export function createAdsWorkerRuntimeDeps(options: {
   integrationsService: IntegrationsService;
+  rawEnv?: Record<string, string | undefined>;
 }): {
   adsRepo: WorkerAdsRepo;
   conversionsRepo: WorkerConversionsRepo;
 } {
-  const { integrationsService } = options;
+  const { integrationsService, rawEnv } = options;
   const adsService = new AdsService({
     store: new MongoAdsStore(),
     socialPostStore: new MongoSocialPostStore(),
     integrationsService,
-    enqueueOutbox: async () => ({}),
+    enqueueOutbox: (input) => enqueueOutboxEvent(input),
   });
 
   const resolveAdCredentials = async (
@@ -280,6 +279,24 @@ export function createAdsWorkerRuntimeDeps(options: {
       const result = await adsService.evaluateAutoPauseRules(workspaceId, campaignId, metrics);
       return { paused: result.status === 'AUTO_PAUSED_CPA' };
     },
+    async enqueuePauseFallback(campaign) {
+      await enqueueOutboxEvent({
+        workspaceId: campaign.workspaceId,
+        eventType: 'ads.campaign.status_update',
+        aggregateType: 'AdCampaign',
+        aggregateId: campaign.id,
+        idempotencyKey: `ads.campaign.status_update:${campaign.id}:PAUSED:fallback`,
+        payload: {
+          campaignId: campaign.id,
+          workspaceId: campaign.workspaceId,
+          platform: campaign.platform,
+          ...(campaign.integrationId ? { integrationId: campaign.integrationId } : {}),
+          ...(campaign.externalCampaignId ? { externalCampaignId: campaign.externalCampaignId } : {}),
+          targetStatus: 'PAUSED',
+          trigger: 'auto_pause_cpa_fallback',
+        },
+      });
+    },
   };
 
   const conversionsRepo: WorkerConversionsRepo = {
@@ -303,7 +320,23 @@ export function createAdsWorkerRuntimeDeps(options: {
         destinations: doc.destinations,
       };
     },
-    resolveTargetCredentials: (workspaceId, provider) => resolveAdCredentials(workspaceId, provider),
+    async resolveTargetCredentials(workspaceId, provider, target) {
+      const secrets = await resolveAdCredentials(workspaceId, provider, target?.integrationId);
+      if (!secrets) return null;
+      const list = await integrationsService.listIntegrations(workspaceId, { provider }).catch(() => []);
+      const pub = target?.integrationId
+        ? list.find((item) => item.id === target.integrationId)
+        : list.find((item) => item.status === 'active');
+      if (provider === 'meta_ads') {
+        const pixelId = secrets.pixelId ?? secrets.metaPixelId ?? target?.pixelId ?? pub?.metadata?.pixelId ?? pub?.metadata?.metaPixelId;
+        return { ...secrets, ...(secrets.capiAccessToken ? { accessToken: secrets.capiAccessToken } : {}), ...(pixelId ? { pixelId } : {}) };
+      }
+      const customerId = secrets.customerId ?? target?.customerId ?? pub?.metadata?.customerId ?? pub?.accountExternalId;
+      const conversionActionId = secrets.conversionActionId ?? secrets.conversionAction ?? target?.conversionActionId ?? pub?.metadata?.conversionActionId ?? pub?.metadata?.conversionAction;
+      const clientId = secrets.clientId ?? rawEnv?.GOOGLE_ADS_CLIENT_ID;
+      const clientSecret = secrets.clientSecret ?? rawEnv?.GOOGLE_ADS_CLIENT_SECRET;
+      return { ...secrets, ...(customerId ? { customerId } : {}), ...(conversionActionId ? { conversionActionId } : {}), ...(clientId ? { clientId } : {}), ...(clientSecret ? { clientSecret } : {}) };
+    },
     async saveDeliveryOutcome(workspaceId, conversionId, update) {
       if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(conversionId)) return;
       await ConversionEventModel.updateOne(
