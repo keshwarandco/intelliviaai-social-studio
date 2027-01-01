@@ -1,26 +1,15 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { apiClient, ApiClientError } from '../../../lib/api-client';
+import {
+  INTEGRATION_PROVIDER_OPTIONS,
+  buildValidatedSecrets,
+  getProviderCredentialFields,
+} from '../../../lib/provider-credentials';
 import { useWorkspace } from '../../../lib/workspace-context';
 import type { IntegrationRecord } from '../../../lib/types';
 import { RoleGate } from '../../../components/guard/role-gate';
-
-const PROVIDER_OPTIONS = [
-  'meta',
-  'linkedin',
-  'google_business',
-  'youtube',
-  'x_twitter',
-  'meta_whatsapp_cloud',
-  'twilio_sms',
-  'msg91_dlt',
-  'resend_email',
-  'web_push',
-  'openai',
-  'anthropic',
-  'google_gemini',
-] as const;
 
 export default function IntegrationsPage() {
   const { activeWorkspace, authenticated } = useWorkspace();
@@ -28,41 +17,68 @@ export default function IntegrationsPage() {
   const [provider, setProvider] = useState<string>('meta');
   const [authMode, setAuthMode] = useState<IntegrationRecord['authMode']>('byo_app_credentials');
   const [accountName, setAccountName] = useState('');
-  const [apiKeyOrToken, setApiKeyOrToken] = useState('');
+  const [credentialValues, setCredentialValues] = useState<Record<string, string>>({});
   const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const credentialFields = useMemo(() => getProviderCredentialFields(provider), [provider]);
 
   useEffect(() => {
+    setIntegrations([]);
+    setAccountName('');
+    setCredentialValues({});
+    setStatus(null);
+    setError(null);
     if (!authenticated) return;
+
     void apiClient
       .listIntegrations()
       .then((res) => setIntegrations(res.integrations))
-      .catch(() => undefined);
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load integrations');
+      });
   }, [authenticated, activeWorkspace.workspaceId]);
+
+  function handleProviderChange(nextProvider: string) {
+    setProvider(nextProvider);
+    setCredentialValues({});
+    setError(null);
+  }
 
   async function handleConnect(event: React.FormEvent) {
     event.preventDefault();
     setStatus(null);
-    const secrets =
-      authMode === 'byo_app_credentials' || authMode === 'system_user_token'
-        ? { apiKey: apiKeyOrToken }
-        : undefined;
+    setError(null);
+
+    const validation = buildValidatedSecrets(provider, authMode, credentialValues);
+    if (!validation.ok) {
+      setError(validation.error);
+      return;
+    }
+
     try {
       const { integration } = await apiClient.createIntegration({
         provider,
         authMode,
-        accountName: accountName || undefined,
-        secrets,
+        accountName: accountName.trim() || undefined,
+        secrets: validation.secrets,
       });
       setIntegrations((prev) => [integration, ...prev]);
-      setApiKeyOrToken('');
-      setStatus(`Connected ${integration.provider} (${integration.authMode}) — secrets redacted.`);
+      setCredentialValues({});
+      setAccountName('');
+      setStatus(`Connected ${integration.provider} (${integration.authMode}) — secrets encrypted & redacted.`);
     } catch (err) {
-      setStatus(err instanceof ApiClientError ? err.message : 'Preview: integration staged');
+      if (!authenticated && !(err instanceof ApiClientError)) {
+        setStatus('Preview: sign in to encrypt and store workspace credentials.');
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to save integration');
     }
   }
 
   async function handleHealthProbe(id: string) {
     setStatus(null);
+    setError(null);
     try {
       const health = await apiClient.checkIntegrationHealth(id);
       setIntegrations((prev) =>
@@ -70,7 +86,7 @@ export default function IntegrationsPage() {
           item.id === id
             ? {
                 ...item,
-                healthStatus: health.healthStatus as IntegrationRecord['healthStatus'],
+                healthStatus: health.healthStatus,
                 lastError: health.lastError,
               }
             : item
@@ -78,7 +94,7 @@ export default function IntegrationsPage() {
       );
       setStatus(`Health probe: ${health.healthStatus}${health.lastError ? ` — ${health.lastError}` : ''}`);
     } catch (err) {
-      setStatus(err instanceof ApiClientError ? err.message : 'Probe failed');
+      setError(err instanceof Error ? err.message : 'Health probe failed');
     }
   }
 
@@ -90,6 +106,12 @@ export default function IntegrationsPage() {
           Connect 1-click OAuth or BYO App Credentials / System User Tokens & AI BYOK keys encrypted per workspace with AES-256-GCM.
         </p>
       </div>
+
+      {error ? (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-900">
+          {error}
+        </div>
+      ) : null}
 
       {status ? (
         <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-2 text-xs text-sky-900">
@@ -106,10 +128,10 @@ export default function IntegrationsPage() {
             Provider (Social, Messaging, Customer web_push, or AI BYOK)
             <select
               value={provider}
-              onChange={(e) => setProvider(e.target.value)}
+              onChange={(e) => handleProviderChange(e.target.value)}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
             >
-              {PROVIDER_OPTIONS.map((p) => (
+              {INTEGRATION_PROVIDER_OPTIONS.map((p) => (
                 <option key={p} value={p}>
                   {p}
                 </option>
@@ -131,7 +153,7 @@ export default function IntegrationsPage() {
             </select>
           </label>
 
-          <label className="block text-xs font-medium text-slate-700">
+          <label className="block text-xs font-medium text-slate-700 sm:col-span-2">
             Account Label
             <input
               type="text"
@@ -142,16 +164,23 @@ export default function IntegrationsPage() {
             />
           </label>
 
-          <label className="block text-xs font-medium text-slate-700">
-            Secret Token / API Key (write-only, never returned)
-            <input
-              type="password"
-              value={apiKeyOrToken}
-              onChange={(e) => setApiKeyOrToken(e.target.value)}
-              placeholder="sk-... or EAAG..."
-              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-          </label>
+          {credentialFields.map((field) => (
+            <label key={field.key} className="block text-xs font-medium text-slate-700">
+              {field.label}
+              {field.required && authMode !== 'platform_managed' && authMode !== 'oauth_managed'
+                ? ' *'
+                : ''}
+              <input
+                type={field.secret ? 'password' : 'text'}
+                value={credentialValues[field.key] ?? ''}
+                onChange={(e) =>
+                  setCredentialValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                }
+                placeholder={field.placeholder}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </label>
+          ))}
 
           <div className="sm:col-span-2">
             <button
@@ -181,7 +210,7 @@ export default function IntegrationsPage() {
                 </p>
                 <p className="text-xs text-slate-500">
                   Mode: {item.authMode} · Health: <strong>{item.healthStatus}</strong>
-                  {item.capabilities.notes ? ` · ${item.capabilities.notes}` : ''}
+                  {item.lastError ? ` · ${item.lastError}` : ''}
                 </p>
               </div>
               <button

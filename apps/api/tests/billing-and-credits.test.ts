@@ -854,8 +854,8 @@ describe('Webhook signature verification & billing HTTP routes', () => {
         country: 'GB',
         planCode: 'starter',
         billingCycle: 'monthly',
-        successUrl: 'https://app.intelliviaai.com/settings/billing?ok=1',
-        cancelUrl: 'https://app.intelliviaai.com/settings/billing?cancel=1',
+        successUrl: 'https://app.intelliviaai.com/billing?ok=1',
+        cancelUrl: 'https://app.intelliviaai.com/billing?cancel=1',
       },
     });
     expect(ukCheckout.statusCode).toBe(201);
@@ -1331,8 +1331,8 @@ describe('Webhook signature verification & billing HTTP routes', () => {
         unitAmountMinor: 12900,
         credits: 3500,
         vatNumber: 'GB123456789',
-        successUrl: 'https://app.intelliviaai.com/settings/billing?status=success',
-        cancelUrl: 'https://app.intelliviaai.com/settings/billing?status=canceled',
+        successUrl: 'https://app.intelliviaai.com/billing?status=success',
+        cancelUrl: 'https://app.intelliviaai.com/billing?status=canceled',
       });
       const subBody = new URLSearchParams(String(fetchSpy.mock.calls[0][1]?.body));
       expect(subBody.get('mode')).toBe('subscription');
@@ -1350,8 +1350,8 @@ describe('Webhook signature verification & billing HTTP routes', () => {
         currency: 'GBP',
         unitAmountMinor: 2500,
         credits: 1000,
-        successUrl: 'https://app.intelliviaai.com/settings/billing?status=success',
-        cancelUrl: 'https://app.intelliviaai.com/settings/billing?status=canceled',
+        successUrl: 'https://app.intelliviaai.com/billing?status=success',
+        cancelUrl: 'https://app.intelliviaai.com/billing?status=canceled',
       });
       const packBody = new URLSearchParams(String(fetchSpy.mock.calls[1][1]?.body));
       expect(packBody.get('mode')).toBe('payment');

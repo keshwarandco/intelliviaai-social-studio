@@ -4,13 +4,17 @@ import { Redis } from 'ioredis';
 import type { FastifyInstance } from 'fastify';
 import { buildApiApp } from './app.js';
 import { parseApiEnv, type ApiEnv } from './config/env.js';
-import { assertRedisNoEviction } from './config/redis.js';
-import type { IntegrationProvider } from './models/workspace-integration.model.js';
-import { AuthService } from './modules/auth/auth.service.js';
+import { assertRedisNoEviction, type RedisConfigClient } from './config/redis.js';
 import {
-  IntegrationsService,
-  type PlatformCredentialsProvider,
-} from './modules/integrations/integrations.service.js';
+  createBullMqStatsProvider,
+  createEnvPlatformCredentials,
+  createLegacyChatResponder,
+  createLiveIntegrationProbe,
+  withTimeout,
+  type RedisStatsClient,
+} from './config/server-wiring.js';
+import { AuthService } from './modules/auth/auth.service.js';
+import { IntegrationsService } from './modules/integrations/integrations.service.js';
 import { CreditLedgerService } from './modules/billing/credit-ledger.service.js';
 import { BillingRouterService } from './modules/billing/billing-router.service.js';
 import { BrandKitService } from './modules/catalog/brand-kit.service.js';
@@ -22,68 +26,18 @@ import { SocialPostService } from './modules/social/social-post.service.js';
 import { MessagingService } from './modules/messaging/messaging.service.js';
 import { LegacyService } from './modules/legacy-bridge/legacy.service.js';
 
-function compactSecrets(entries: Record<string, string | undefined>): Record<string, string> | null {
-  const result: Record<string, string> = {};
-  for (const [key, value] of Object.entries(entries)) {
-    if (typeof value === 'string' && value.trim().length > 0) {
-      result[key] = value.trim();
-    }
-  }
-  return Object.keys(result).length > 0 ? result : null;
+const DEFAULT_REDIS_TIMEOUT_MS = 2500;
+
+export interface ApiRedisClient extends RedisConfigClient, RedisStatsClient {
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  ping(): Promise<string>;
+  quit(): Promise<unknown>;
+  disconnect(): void;
 }
 
-function createEnvPlatformCredentials(
-  rawEnv: Record<string, string | undefined>
-): PlatformCredentialsProvider {
-  return (provider: IntegrationProvider) => {
-    switch (provider) {
-      case 'openai':
-        return compactSecrets({ apiKey: rawEnv.OPENAI_API_KEY });
-      case 'google_gemini':
-        return compactSecrets({ apiKey: rawEnv.GEMINI_API_KEY });
-      case 'anthropic':
-        return compactSecrets({ apiKey: rawEnv.ANTHROPIC_API_KEY });
-      case 'meta':
-        return compactSecrets({ appId: rawEnv.META_APP_ID, appSecret: rawEnv.META_APP_SECRET });
-      case 'linkedin':
-        return compactSecrets({
-          clientId: rawEnv.LINKEDIN_CLIENT_ID,
-          clientSecret: rawEnv.LINKEDIN_CLIENT_SECRET,
-        });
-      case 'google_business':
-      case 'youtube':
-        return compactSecrets({
-          clientId: rawEnv.GOOGLE_CLIENT_ID,
-          clientSecret: rawEnv.GOOGLE_CLIENT_SECRET,
-        });
-      case 'x_twitter':
-        return compactSecrets({
-          clientId: rawEnv.X_CLIENT_ID,
-          clientSecret: rawEnv.X_CLIENT_SECRET,
-        });
-      case 'meta_whatsapp_cloud':
-        return compactSecrets({
-          phoneNumberId: rawEnv.WHATSAPP_PHONE_NUMBER_ID,
-          accessToken: rawEnv.WHATSAPP_ACCESS_TOKEN,
-        });
-      case 'twilio_sms':
-        return compactSecrets({
-          accountSid: rawEnv.TWILIO_ACCOUNT_SID,
-          authToken: rawEnv.TWILIO_AUTH_TOKEN,
-          fromNumber: rawEnv.TWILIO_FROM_NUMBER,
-        });
-      case 'smsgatewayhub_dlt':
-      case 'msg91_dlt':
-        return compactSecrets({
-          senderId: rawEnv.DLT_SENDER_ID,
-          entityId: rawEnv.DLT_ENTITY_ID,
-        });
-      case 'resend_email':
-        return compactSecrets({ apiKey: rawEnv.RESEND_API_KEY });
-      default:
-        return null;
-    }
-  };
+export interface StartApiServerOptions {
+  createRedisClient?: (env: ApiEnv) => ApiRedisClient;
+  redisTimeoutMs?: number;
 }
 
 export interface ApiServerHandle {
@@ -92,28 +46,39 @@ export interface ApiServerHandle {
   shutdown: () => Promise<void>;
 }
 
+function createDefaultRedisClient(env: ApiEnv): ApiRedisClient {
+  return new Redis(env.REDIS_URL, {
+    db: env.REDIS_DB,
+    enableOfflineQueue: false,
+    maxRetriesPerRequest: 1,
+    connectTimeout: 3000,
+    commandTimeout: 2000,
+    retryStrategy: (times: number) => (times <= 2 ? 200 : null),
+  });
+}
+
 /**
  * Connects MongoDB and Redis (verifying maxmemory-policy=noeviction), instantiates
  * production services, and starts the Fastify API server.
  */
 export async function startApiServer(
-  rawEnv: Record<string, string | undefined> = process.env
+  rawEnv: Record<string, string | undefined> = process.env,
+  options: StartApiServerOptions = {}
 ): Promise<ApiServerHandle> {
   const env = parseApiEnv(rawEnv);
-
-  const redis = new Redis(env.REDIS_URL, {
-    db: env.REDIS_DB,
-    maxRetriesPerRequest: null,
-    enableReadyCheck: true,
-  });
+  const redisTimeoutMs = options.redisTimeoutMs ?? DEFAULT_REDIS_TIMEOUT_MS;
+  const redis = (options.createRedisClient ?? createDefaultRedisClient)(env);
+  redis.on('error', () => undefined);
 
   try {
-    await assertRedisNoEviction(redis);
+    await withTimeout(assertRedisNoEviction(redis), redisTimeoutMs, 'Redis noeviction check');
     await mongoose.connect(env.MONGODB_URI);
 
+    const liveProbe = createLiveIntegrationProbe();
     const integrationsService = new IntegrationsService({
       vaultMasterKey: env.VAULT_MASTER_KEY,
       getPlatformCredentials: createEnvPlatformCredentials(rawEnv),
+      defaultProbe: liveProbe,
     });
     const creditLedger = new CreditLedgerService();
 
@@ -128,7 +93,7 @@ export async function startApiServer(
         const mongoReady = mongoose.connection.readyState === 1;
         let redisReady = false;
         try {
-          redisReady = (await redis.ping()) === 'PONG';
+          redisReady = (await withTimeout(redis.ping(), redisTimeoutMs, 'Redis ping')) === 'PONG';
         } catch {
           redisReady = false;
         }
@@ -136,6 +101,7 @@ export async function startApiServer(
       },
       authService: new AuthService({ jwtSecret: env.JWT_SECRET }),
       integrationsService,
+      integrationProbeFn: liveProbe,
       billingService: new BillingRouterService({
         creditLedger,
         stripeSecretKey: rawEnv.STRIPE_SECRET_KEY,
@@ -169,7 +135,11 @@ export async function startApiServer(
         creditLedger,
         integrationsService,
       }),
-      legacyService: new LegacyService({ jwtSecret: env.JWT_SECRET }),
+      legacyService: new LegacyService({
+        jwtSecret: env.JWT_SECRET,
+        chatResponder: createLegacyChatResponder({ rawEnv, integrationsService }),
+        bullMqStatsProvider: createBullMqStatsProvider(redis, env.REDIS_KEY_PREFIX),
+      }),
     });
 
     await app.listen({ port: env.PORT, host: '0.0.0.0' });
@@ -180,13 +150,13 @@ export async function startApiServer(
       shuttingDown = true;
       await app.close();
       await mongoose.disconnect();
-      await redis.quit();
+      await withTimeout(redis.quit(), 1000, 'Redis quit').catch(() => redis.disconnect());
     };
 
     return { app, env, shutdown };
   } catch (err) {
     await mongoose.disconnect().catch(() => undefined);
-    await redis.quit().catch(() => undefined);
+    redis.disconnect();
     throw err;
   }
 }

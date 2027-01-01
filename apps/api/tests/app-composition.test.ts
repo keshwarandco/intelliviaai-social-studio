@@ -1,252 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import mongoose from 'mongoose';
-import { getRegulationProfile } from '@intellivia/shared';
-import { buildApiApp, type ApiAppDeps } from '../src/app.js';
+import { describe, expect, it, vi } from 'vitest';
+import { buildApiApp } from '../src/app.js';
 import { signAccessToken } from '../src/plugins/auth-guard.js';
-import { AuthService } from '../src/modules/auth/auth.service.js';
-import { createInMemoryAuthStore } from './helpers/auth-test-app.js';
 import {
-  IntegrationsService,
-  type IntegrationStore,
-} from '../src/modules/integrations/integrations.service.js';
-import { CreditLedgerService } from '../src/modules/billing/credit-ledger.service.js';
-import { InMemoryAtomicCreditStore } from '../src/modules/billing/credit-ledger.store.js';
-import { BillingRouterService } from '../src/modules/billing/billing-router.service.js';
-import { InMemoryBillingStore } from '../src/modules/billing/billing.store.js';
-import {
-  BrandKitService,
-  type BrandKitStore,
-} from '../src/modules/catalog/brand-kit.service.js';
-import {
-  SubjectService,
-  type SubjectStore,
-} from '../src/modules/catalog/subject.service.js';
-import { DsarService } from '../src/modules/compliance/dsar.service.js';
-import type { DsarStore } from '../src/modules/compliance/dsar.store.js';
-import { UnifiedAIService } from '../src/modules/ai-studio/unified-ai.service.js';
-import { CreativeStudioService } from '../src/modules/ai-studio/creative-studio.service.js';
-import { SocialPostService } from '../src/modules/social/social-post.service.js';
-import { InMemorySocialPostStore } from '../src/modules/social/social-post.store.js';
-import { MessagingService } from '../src/modules/messaging/messaging.service.js';
-import { InMemoryMessagingStore } from '../src/modules/messaging/messaging.store.js';
-import { LegacyService } from '../src/modules/legacy-bridge/legacy.service.js';
-import { createInMemoryLegacyStore } from '../src/modules/legacy-bridge/legacy.memory-store.js';
-
-const TEST_JWT_SECRET = 'app-composition-test-jwt-secret-32chars!';
-const TEST_VAULT_KEY = 'a'.repeat(64);
-
-function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
-  const authStore = createInMemoryAuthStore();
-  const orgId = new mongoose.Types.ObjectId().toHexString();
-  const workspaceId = new mongoose.Types.ObjectId().toHexString();
-  const userId = new mongoose.Types.ObjectId().toHexString();
-  const uk = getRegulationProfile('GB');
-
-  authStore.seedOrganization({
-    id: orgId,
-    name: 'Intellivia HQ',
-    slug: 'intellivia-hq',
-    dataRegion: uk.dataRegion,
-    billingCountry: 'GB',
-    primaryCurrency: uk.currency,
-    creditBalance: 500,
-    status: 'active',
-    ownerUserId: userId,
-  });
-  authStore.seedWorkspace({
-    id: workspaceId,
-    organizationId: orgId,
-    name: 'Intellivia HQ Workspace',
-    slug: 'intellivia-hq',
-    country: 'GB',
-    currency: uk.currency,
-    timezone: uk.defaultTimezone,
-    locale: uk.defaultLocale,
-    dataRegion: uk.dataRegion,
-    status: 'active',
-  });
-  authStore.seedUser({
-    id: userId,
-    email: 'owner@intelliviaai.com',
-    passwordHash: 'not-used',
-    name: 'Owner',
-    defaultOrganizationId: orgId,
-    defaultWorkspaceId: workspaceId,
-    status: 'active',
-  });
-  authStore.seedMembership({
-    organizationId: orgId,
-    workspaceId,
-    userId,
-    role: 'ORG_OWNER',
-    status: 'active',
-  });
-
-  const authService = new AuthService({ jwtSecret: TEST_JWT_SECRET, store: authStore });
-  const integrationStore: IntegrationStore = {
-    async listByWorkspace() {
-      return [];
-    },
-    async findById() {
-      return null;
-    },
-    async findByProvider() {
-      return [];
-    },
-    async create() {
-      throw new Error('Not implemented in composition smoke stub');
-    },
-    async updateHealth() {
-      return null;
-    },
-    async deleteById() {
-      return false;
-    },
-  };
-  const integrationsService = new IntegrationsService({
-    vaultMasterKey: TEST_VAULT_KEY,
-    store: integrationStore,
-  });
-  const creditLedger = new CreditLedgerService(
-    new InMemoryAtomicCreditStore({ [orgId]: 500 })
-  );
-  const billingStore = new InMemoryBillingStore({
-    [orgId]: { billingCountry: 'GB', primaryCurrency: 'GBP', status: 'active' },
-  });
-  const billingService = new BillingRouterService({
-    billingStore,
-    creditLedger,
-    webBaseUrl: 'https://app.intelliviaai.com',
-  });
-  const brandKitStore: BrandKitStore = {
-    async findByWorkspaceId() {
-      return null;
-    },
-    async upsertByWorkspaceId() {
-      throw new Error('Not implemented in composition smoke stub');
-    },
-  };
-  const brandKitService = new BrandKitService({
-    store: brandKitStore,
-    getWorkspaceDefaults: async () => ({
-      name: 'Intellivia HQ Workspace',
-      country: 'GB',
-      currency: 'GBP',
-      locale: 'en-GB',
-    }),
-  });
-  const subjectStore: SubjectStore = {
-    async listByWorkspace() {
-      return [];
-    },
-    async findById() {
-      return null;
-    },
-    async create() {
-      throw new Error('Not implemented in composition smoke stub');
-    },
-    async updateById() {
-      return null;
-    },
-    async deleteById() {
-      return false;
-    },
-  };
-  const subjectService = new SubjectService({ store: subjectStore });
-  const dsarStore: DsarStore = {
-    async findContactById() {
-      return null;
-    },
-    async findContactByEmail() {
-      return null;
-    },
-    async findContactByPhone() {
-      return null;
-    },
-    async createContact() {
-      throw new Error('Not implemented in composition smoke stub');
-    },
-    async updateContact() {
-      return null;
-    },
-    async createConsentRecord() {
-      throw new Error('Not implemented in composition smoke stub');
-    },
-    async listConsentRecordsByContact() {
-      return [];
-    },
-    async anonymizeConsentRecordsByContact() {
-      return 0;
-    },
-    async createPrivacyRequest() {
-      throw new Error('Not implemented in composition smoke stub');
-    },
-    async listPrivacyRequestsByContact() {
-      return [];
-    },
-    async anonymizePrivacyRequestsByContact() {
-      return 0;
-    },
-  };
-  const dsarService = new DsarService({
-    store: dsarStore,
-    getWorkspaceCountry: async () => 'GB',
-  });
-  const unifiedAIService = new UnifiedAIService({
-    integrationsService,
-    creditLedgerService: creditLedger,
-  });
-  const creativeStudioService = new CreativeStudioService({
-    integrationsService,
-    creditLedgerService: creditLedger,
-  });
-  const socialPostService = new SocialPostService({
-    store: new InMemorySocialPostStore(),
-    enqueueOutbox: async () => ({}),
-  });
-  const messagingService = new MessagingService({
-    store: new InMemoryMessagingStore(),
-    creditLedger,
-    integrationsService,
-    enqueueOutbox: async () => ({}),
-  });
-  const legacyService = new LegacyService({
-    jwtSecret: TEST_JWT_SECRET,
-    store: createInMemoryLegacyStore(),
-    resolveFlagshipWorkspace: async () => ({
-      organizationId: orgId,
-      workspaceId,
-      ownerUserId: userId,
-    }),
-    findUserByEmail: (email) => authStore.findUserByEmail(email),
-    findUserById: (id) => authStore.findUserById(id),
-    resolveMembership: (input) => authStore.resolveMembership(input),
-    enqueueOutbox: async () => ({}),
-  });
-
-  const deps: ApiAppDeps = {
-    jwtSecret: TEST_JWT_SECRET,
-    nodeEnv: 'production',
-    isProduction: true,
-    webBaseUrl: 'https://app.intelliviaai.com',
-    resolveMembership: (input) => authStore.resolveMembership(input),
-    checkReadiness: async () => ({ mongo: true, redis: true }),
-    authService,
-    integrationsService,
-    billingService,
-    brandKitService,
-    subjectService,
-    dsarService,
-    unifiedAIService,
-    creativeStudioService,
-    socialPostService,
-    messagingService,
-    legacyService,
-    ...overrides,
-  };
-
-  return { deps, orgId, workspaceId, userId };
-}
+  createBullMqStatsProvider,
+  createEnvPlatformCredentials,
+  createLiveIntegrationProbe,
+} from '../src/config/server-wiring.js';
+import { startApiServer } from '../src/server.js';
+import { createCompositionTestDeps, TEST_JWT_SECRET, TEST_VAULT_KEY } from './helpers/composition-deps.js';
 
 describe('API Composition Root (apps/api/src/app.ts)', () => {
   it('exposes /healthz returning 200 when ready and 503 when degraded', async () => {
@@ -343,5 +104,141 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
     });
 
     await app.close();
+  });
+
+  it('maps createEnvPlatformCredentials keys accurately for Twilio, DLT SMS, and Resend', () => {
+    const resolveCreds = createEnvPlatformCredentials({
+      TWILIO_ACCOUNT_SID: 'AC123',
+      TWILIO_AUTH_TOKEN: 'auth-tok',
+      TWILIO_FROM_NUMBER: '+15551234567',
+      DLT_SMS_API_KEY: 'dlt-key-1',
+      DLT_SENDER_HEADER: 'INTLVA',
+      DLT_ENTITY_ID: '110100000001',
+      MSG91_API_KEY: 'msg91-key-1',
+      RESEND_API_KEY: 're_test_123',
+      RESEND_FROM_EMAIL: 'studio@intelliviaai.com',
+    });
+
+    expect(resolveCreds('twilio_sms')).toEqual({
+      accountSid: 'AC123',
+      authToken: 'auth-tok',
+      from: '+15551234567',
+    });
+    expect(resolveCreds('smsgatewayhub_dlt')).toEqual({
+      apiKey: 'dlt-key-1',
+      senderHeader: 'INTLVA',
+      dltEntityId: '110100000001',
+    });
+    expect(resolveCreds('msg91_dlt')).toEqual({
+      apiKey: 'msg91-key-1',
+      senderHeader: 'INTLVA',
+      dltEntityId: '110100000001',
+    });
+    expect(resolveCreds('resend_email')).toEqual({
+      apiKey: 're_test_123',
+      fromEmail: 'studio@intelliviaai.com',
+    });
+  });
+
+  it('fails fast on startApiServer when Redis config check hangs or rejects', async () => {
+    const disconnectSpy = vi.fn();
+    const quitSpy = vi.fn().mockResolvedValue('OK');
+
+    await expect(
+      startApiServer(
+        {
+          NODE_ENV: 'test',
+          MONGODB_URI: 'mongodb://127.0.0.1:27017/intellivia_test',
+          REDIS_URL: 'redis://127.0.0.1:6399',
+          JWT_SECRET: TEST_JWT_SECRET,
+          VAULT_MASTER_KEY: TEST_VAULT_KEY,
+        },
+        {
+          redisTimeoutMs: 50,
+          createRedisClient: () => ({
+            on: vi.fn(),
+            config: () => new Promise(() => undefined),
+            ping: async () => 'PONG',
+            llen: async () => 0,
+            zcard: async () => 0,
+            quit: quitSpy,
+            disconnect: disconnectSpy,
+          }),
+        }
+      )
+    ).rejects.toThrow(/timed out/i);
+
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('probes provider endpoints with bounded timeout and aggregates BullMQ depths', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ data: [] }), { status: 200 })
+    );
+    const probe = createLiveIntegrationProbe(fetchMock);
+    const ok = await probe({
+      workspaceId: 'ws-1',
+      integrationId: 'int-1',
+      provider: 'openai',
+      authMode: 'byo_app_credentials',
+      secrets: { apiKey: 'sk-test-123456789' },
+    });
+    expect(ok).toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.openai.com/v1/models',
+      expect.objectContaining({ method: 'GET' })
+    );
+
+    const statsProvider = createBullMqStatsProvider(
+      {
+        llen: async (key: string) => (key.endsWith(':wait') ? 2 : key.endsWith(':active') ? 1 : 0),
+        zcard: async (key: string) => (key.endsWith(':failed') ? 3 : 0),
+      },
+      'intellivia:'
+    );
+    const stats = await statsProvider();
+    expect(stats).toEqual({ waiting: 4, active: 2, failed: 6 });
+  });
+
+  it('defaults BillingRouterService checkout redirect URLs to /billing?status=...', async () => {
+    const { BillingRouterService, InMemoryBillingStore } = await import(
+      '../src/modules/billing/billing-router.service.js'
+    );
+    const { CreditLedgerService } = await import(
+      '../src/modules/billing/credit-ledger.service.js'
+    );
+    const { InMemoryAtomicCreditStore } = await import(
+      '../src/modules/billing/credit-ledger.store.js'
+    );
+
+    const stripeSpy = vi.fn().mockResolvedValue({
+      sessionId: 'cs_default_1',
+      url: 'https://checkout.stripe.com/c/pay/cs_default_1',
+    });
+    const service = new BillingRouterService({
+      billingStore: new InMemoryBillingStore({
+        'org-def': { billingCountry: 'GB', primaryCurrency: 'GBP', status: 'active' },
+      }),
+      creditLedger: new CreditLedgerService(new InMemoryAtomicCreditStore({ 'org-def': 100 })),
+      webBaseUrl: 'https://app.intelliviaai.com',
+      adapters: {
+        createStripeCheckoutSession: stripeSpy,
+        createRazorpayOrder: vi.fn(),
+      },
+    });
+
+    await service.createCheckoutSession({
+      organizationId: 'org-def',
+      country: 'GB',
+      planCode: 'starter',
+      billingCycle: 'monthly',
+    });
+
+    expect(stripeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        successUrl: 'https://app.intelliviaai.com/billing?status=success',
+        cancelUrl: 'https://app.intelliviaai.com/billing?status=canceled',
+      })
+    );
   });
 });

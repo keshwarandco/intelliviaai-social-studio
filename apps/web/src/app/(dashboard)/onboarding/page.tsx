@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   INDUSTRY_PACKS,
   INDUSTRY_PACK_IDS,
@@ -14,18 +14,28 @@ import { useWorkspace } from '../../../lib/workspace-context';
 import { RoleGate } from '../../../components/guard/role-gate';
 
 export default function OnboardingPage() {
-  const { activeWorkspace } = useWorkspace();
+  const { activeWorkspace, authenticated } = useWorkspace();
   const [country, setCountry] = useState<TargetCountry>(activeWorkspace.country);
   const [brandName, setBrandName] = useState(activeWorkspace.name);
   const [selectedPack, setSelectedPack] = useState<IndustryPackId>('b2b_saas');
   const [overwrite, setOverwrite] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCountry(activeWorkspace.country);
+    setBrandName(activeWorkspace.name);
+    setOverwrite(false);
+    setStatus(null);
+    setError(null);
+  }, [activeWorkspace.workspaceId, activeWorkspace.country, activeWorkspace.name, authenticated]);
 
   const profile = getRegulationProfile(country);
 
   async function handleBootstrap(packId: IndustryPackId) {
     setSelectedPack(packId);
     setStatus(null);
+    setError(null);
     try {
       const res = await apiClient.applyIndustryPack({
         packId,
@@ -35,8 +45,11 @@ export default function OnboardingPage() {
       });
       setStatus(`Bootstrapped "${res.brandKit.brandName}" with pack "${packId}" (${country}).`);
     } catch (err) {
-      const msg = err instanceof ApiClientError ? err.message : 'Preview mode: pack staged locally';
-      setStatus(`${msg} (${INDUSTRY_PACKS[packId].name})`);
+      if (!authenticated && !(err instanceof ApiClientError)) {
+        setStatus(`Preview mode: pack staged locally (${INDUSTRY_PACKS[packId].name})`);
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to bootstrap industry pack');
     }
   }
 
@@ -96,6 +109,12 @@ export default function OnboardingPage() {
         </div>
       </section>
 
+      {error ? (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+          {error}
+        </div>
+      ) : null}
+
       {status ? (
         <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
           {status}
@@ -133,7 +152,7 @@ export default function OnboardingPage() {
                 </div>
               </div>
 
-              <div className="mt-4 pt-3 border-t border-slate-100">
+              <div className="mt-4 border-t border-slate-100 pt-3">
                 <RoleGate
                   role={activeWorkspace.role}
                   permission="brand:manage"

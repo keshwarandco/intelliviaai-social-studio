@@ -17,12 +17,14 @@ import {
   resolveApiBaseUrl,
 } from './api-http';
 import type {
-  AiCopyVariation,
+  AiCopyResponse,
+  AiImageResponse,
   AuthResponse,
   BrandKitRecord,
   CheckoutSessionRecord,
   IntegrationRecord,
   MarketingSubjectRecord,
+  PresignedUploadResponse,
   SocialPostRecord,
   WorkspaceSummary,
 } from './types';
@@ -37,7 +39,7 @@ export class IntelliviaApiClient extends ApiHttpTransport {
       skipAuthRefresh: true,
       skipWorkspaceHeader: true,
     });
-    this.setSession(res.accessToken, res.user.defaultWorkspaceId ?? null);
+    this.setSession(res.accessToken, res.workspace?.workspaceId ?? res.user.defaultWorkspaceId ?? null);
     return res;
   }
 
@@ -110,7 +112,7 @@ export class IntelliviaApiClient extends ApiHttpTransport {
     locale?: string;
     prompt?: string;
     count?: number;
-  }): Promise<{ provider: string; model: string; isByok: boolean; variations: AiCopyVariation[] }> {
+  }): Promise<AiCopyResponse> {
     return this.request('/api/v1/ai/copy', {
       method: 'POST',
       body: JSON.stringify(input),
@@ -126,18 +128,18 @@ export class IntelliviaApiClient extends ApiHttpTransport {
     primaryColor?: string;
     accentColor?: string;
     format?: AspectRatio;
-  }): Promise<{ mediaUrl: string; mode: string; costCredits: number }> {
+  }): Promise<AiImageResponse> {
     return this.request('/api/v1/ai/image', {
       method: 'POST',
       body: JSON.stringify(input),
     });
   }
 
-  presignMedia(input: {
+  presignUpload(input: {
     filename: string;
     contentType: string;
     contentLengthBytes: number;
-  }): Promise<{ uploadUrl: string; objectKey: string; publicUrl?: string }> {
+  }): Promise<PresignedUploadResponse> {
     return this.request('/api/v1/media/presign', {
       method: 'POST',
       body: JSON.stringify(input),
@@ -195,7 +197,7 @@ export class IntelliviaApiClient extends ApiHttpTransport {
 
   checkIntegrationHealth(
     id: string
-  ): Promise<{ healthy: boolean; healthStatus: string; lastError?: string }> {
+  ): Promise<{ healthy: boolean; healthStatus: IntegrationRecord['healthStatus']; lastError?: string }> {
     return this.request(`/api/v1/integrations/${encodeURIComponent(id)}/health`, {
       method: 'POST',
       body: JSON.stringify({}),

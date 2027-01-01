@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ASPECT_RATIOS,
   BRAND_TONES,
@@ -23,13 +23,33 @@ export default function BrandKitPage() {
   const [disclaimersText, setDisclaimersText] = useState('Individual results vary.');
   const [aiDisclosureEnabled, setAiDisclosureEnabled] = useState(true);
   const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const resetToWorkspaceDefaults = useCallback(() => {
+    setBrandName(activeWorkspace.name);
+    setPrimaryColor('#0F172A');
+    setAccentColor('#38BDF8');
+    setTone('authoritative');
+    setSpellingVariant(activeWorkspace.country === 'US' ? 'en-US' : 'en-GB');
+    setDefaultAspectRatios(['1:1', '4:5']);
+    setProhibitedClaimsText('guaranteed cure, risk-free');
+    setDisclaimersText('Individual results vary.');
+    setAiDisclosureEnabled(true);
+  }, [activeWorkspace.name, activeWorkspace.country]);
 
   useEffect(() => {
+    setStatus(null);
+    setError(null);
+    resetToWorkspaceDefaults();
     if (!authenticated) return;
+
     void apiClient
       .getBrandKit()
       .then(({ brandKit }) => {
-        if (!brandKit) return;
+        if (!brandKit) {
+          resetToWorkspaceDefaults();
+          return;
+        }
         setBrandName(brandKit.brandName);
         setPrimaryColor(brandKit.primaryColor);
         setAccentColor(brandKit.accentColor ?? '#38BDF8');
@@ -40,8 +60,10 @@ export default function BrandKitPage() {
         setDisclaimersText(brandKit.mandatoryDisclaimers.join('\n'));
         setAiDisclosureEnabled(brandKit.aiDisclosureEnabled);
       })
-      .catch(() => undefined);
-  }, [authenticated, activeWorkspace.workspaceId]);
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load Brand Kit');
+      });
+  }, [authenticated, activeWorkspace.workspaceId, resetToWorkspaceDefaults]);
 
   function toggleRatio(ratio: AspectRatio) {
     setDefaultAspectRatios((prev) =>
@@ -56,6 +78,7 @@ export default function BrandKitPage() {
   async function handleSave(event: React.FormEvent) {
     event.preventDefault();
     setStatus(null);
+    setError(null);
     const prohibitedClaims = prohibitedClaimsText
       .split(',')
       .map((s) => s.trim())
@@ -81,7 +104,11 @@ export default function BrandKitPage() {
       });
       setStatus('Brand Kit saved and ClaimGuard rules synced.');
     } catch (err) {
-      setStatus(err instanceof ApiClientError ? err.message : 'Saved in local preview state.');
+      if (!authenticated && !(err instanceof ApiClientError)) {
+        setStatus('Saved in local preview state.');
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to save Brand Kit');
     }
   }
 
@@ -93,6 +120,12 @@ export default function BrandKitPage() {
           Configure brand colors, locale spelling, prohibited claims, and mandatory legal disclaimers.
         </p>
       </div>
+
+      {error ? (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+          {error}
+        </div>
+      ) : null}
 
       {status ? (
         <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">

@@ -1,49 +1,100 @@
 'use client';
 
-import React, { useState } from 'react';
-import { getRegulationProfile } from '@intellivia/shared';
+import React, { useEffect, useState } from 'react';
+import { getRegulationProfile, type SupportedCurrency } from '@intellivia/shared';
 import { apiClient, ApiClientError } from '../../../lib/api-client';
+import type { CheckoutSessionRecord } from '../../../lib/types';
 import { useWorkspace } from '../../../lib/workspace-context';
 import { RoleGate } from '../../../components/guard/role-gate';
 
 const PLAN_OPTIONS = [
-  { code: 'starter', label: 'Starter', credits: '500 org credits / mo' },
-  { code: 'growth', label: 'Growth', credits: '2,500 org credits / mo' },
-  { code: 'scale', label: 'Scale', credits: '10,000 org credits / mo' },
+  { code: 'starter', label: 'Starter Studio', credits: '1,000 org credits / mo', isOneTime: false },
+  { code: 'growth', label: 'Growth Studio', credits: '3,500 org credits / mo', isOneTime: false },
+  { code: 'scale', label: 'Scale Agency', credits: '10,000 org credits / mo', isOneTime: false },
+  {
+    code: 'credit_pack_1000',
+    label: '1,000 Credit Top-Up Pack',
+    credits: '1,000 credits (one-time)',
+    isOneTime: true,
+  },
 ] as const;
 
+function formatMinorAmount(amountMinor: number, currency: SupportedCurrency): string {
+  return new Intl.NumberFormat('en', { style: 'currency', currency }).format(amountMinor / 100);
+}
+
+function isSafeHttpsUrl(rawUrl: string | undefined): rawUrl is string {
+  if (!rawUrl) return false;
+  try {
+    return new URL(rawUrl).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export default function BillingPage() {
-  const { activeWorkspace, billingSummary } = useWorkspace();
+  const { activeWorkspace, billingSummary, authenticated } = useWorkspace();
   const profile = getRegulationProfile(activeWorkspace.country);
   const [planCode, setPlanCode] = useState<string>('growth');
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>('monthly');
   const [gstin, setGstin] = useState('');
   const [vatNumber, setVatNumber] = useState('');
   const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [lastSession, setLastSession] = useState<CheckoutSessionRecord | null>(null);
+
+  useEffect(() => {
+    setStatus(null);
+    setError(null);
+    setLastSession(null);
+    setGstin('');
+    setVatNumber('');
+  }, [activeWorkspace.workspaceId, authenticated]);
 
   const isIndia = profile.paymentGateway === 'razorpay';
+  const selectedPlan = PLAN_OPTIONS.find((p) => p.code === planCode);
 
   async function handleCheckout(event: React.FormEvent) {
     event.preventDefault();
     setStatus(null);
+    setError(null);
+    setLastSession(null);
+    const origin = typeof window !== 'undefined' ? window.location.origin : undefined;
+
     try {
       const session = await apiClient.createCheckoutSession({
         organizationId: activeWorkspace.organizationId,
         country: activeWorkspace.country,
         planCode,
-        billingCycle,
+        billingCycle: selectedPlan?.isOneTime ? 'monthly' : billingCycle,
         gstin: isIndia && gstin.trim() ? gstin.trim() : undefined,
         vatNumber: !isIndia && vatNumber.trim() ? vatNumber.trim() : undefined,
+        successUrl: origin ? `${origin}/billing?status=success` : undefined,
+        cancelUrl: origin ? `${origin}/billing?status=canceled` : undefined,
       });
-      setStatus(
-        `Checkout ready via ${session.gateway.toUpperCase()} (${session.currency} ${session.amountMajor}, ${session.taxLabel}).`
-      );
+
+      setLastSession(session);
+      const totalFormatted = formatMinorAmount(session.totalAmountMinor, session.currency);
+      const baseFormatted = formatMinorAmount(session.baseAmountMinor, session.currency);
+
+      if (session.gateway === 'stripe') {
+        setStatus(
+          `Stripe session ${session.providerReferenceId} ready (${totalFormatted}, ${session.creditsGranted} credits, ${session.taxSystem}).`
+        );
+        if (isSafeHttpsUrl(session.checkoutUrl) && typeof window !== 'undefined') {
+          window.location.assign(session.checkoutUrl);
+        }
+      } else {
+        setStatus(
+          `Razorpay order ${session.providerReferenceId} created: base ${baseFormatted}, total ${totalFormatted} (${session.creditsGranted} credits, SAC ${session.gstSummary?.sacCode ?? '998314'}).`
+        );
+      }
     } catch (err) {
-      setStatus(
-        err instanceof ApiClientError
-          ? err.message
-          : `Preview: routed to ${profile.paymentGateway.toUpperCase()} (${profile.taxLabel})`
-      );
+      if (!authenticated && !(err instanceof ApiClientError)) {
+        setStatus(`Preview: routed to ${profile.paymentGateway.toUpperCase()} (${profile.taxLabel})`);
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Checkout initialization failed');
     }
   }
 
@@ -61,7 +112,10 @@ export default function BillingPage() {
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <p className="text-xs text-slate-500">Pooled Credit Balance</p>
           <p className="mt-1 text-2xl font-bold text-slate-900">
-            {billingSummary?.creditBalance ?? 0}
+            {billingSummary ? billingSummary.creditBalance : '—'}
+          </p>
+          <p className="mt-1 text-[11px] text-slate-500">
+            Plan: {billingSummary ? billingSummary.planCode : 'Restricted'}
           </p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -78,9 +132,22 @@ export default function BillingPage() {
         </div>
       </div>
 
+      {error ? (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900">
+          {error}
+        </div>
+      ) : null}
+
       {status ? (
         <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
-          {status}
+          <p>{status}</p>
+          {lastSession?.gateway === 'razorpay' ? (
+            <p className="mt-1 font-mono text-[11px]">
+              Order ID: {lastSession.providerReferenceId} · Base:{' '}
+              {formatMinorAmount(lastSession.baseAmountMinor, lastSession.currency)} · Total:{' '}
+              {formatMinorAmount(lastSession.totalAmountMinor, lastSession.currency)}
+            </p>
+          ) : null}
         </div>
       ) : null}
 
@@ -99,7 +166,7 @@ export default function BillingPage() {
         >
           <div className="grid gap-4 sm:grid-cols-2">
             <label className="block text-xs font-medium text-slate-700">
-              Subscription Plan
+              Plan or Credit Pack
               <select
                 value={planCode}
                 onChange={(e) => setPlanCode(e.target.value)}
@@ -116,12 +183,13 @@ export default function BillingPage() {
             <label className="block text-xs font-medium text-slate-700">
               Billing Cycle
               <select
-                value={billingCycle}
+                value={selectedPlan?.isOneTime ? 'monthly' : billingCycle}
+                disabled={Boolean(selectedPlan?.isOneTime)}
                 onChange={(e) => setBillingCycle(e.target.value as 'monthly' | 'annual')}
-                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100"
               >
                 <option value="monthly">Monthly</option>
-                <option value="annual">Annual</option>
+                <option value="annual">Annual (2 months free)</option>
               </select>
             </label>
           </div>

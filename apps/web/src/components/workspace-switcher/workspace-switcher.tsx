@@ -32,7 +32,7 @@ export function WorkspaceSwitcher() {
           {activeWorkspace.country} · {profile.currency} ({profile.dataRegion})
         </span>
         <span className="inline-flex items-center rounded-md bg-sky-50 px-2 py-1 text-xs font-semibold text-sky-800">
-          Credits: {billingSummary?.creditBalance ?? 0}
+          {billingSummary ? `Credits: ${billingSummary.creditBalance}` : 'Credits: —'}
         </span>
         <WorkspaceRoleBadge role={activeWorkspace.role} />
       </div>

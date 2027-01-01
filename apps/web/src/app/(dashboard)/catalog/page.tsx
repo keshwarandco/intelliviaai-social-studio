@@ -34,18 +34,28 @@ export default function CatalogPage() {
   const [priceAmount, setPriceAmount] = useState('99');
   const [factsText, setFactsText] = useState('');
   const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!authenticated) return;
+    setMessage(null);
+    setError(null);
+    if (!authenticated) {
+      setSubjects(PREVIEW_SUBJECTS);
+      return;
+    }
+    setSubjects([]);
     void apiClient
       .listSubjects(filterType === 'all' ? undefined : filterType)
       .then((res) => setSubjects(res.subjects))
-      .catch(() => undefined);
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load catalog subjects');
+      });
   }, [authenticated, filterType, activeWorkspace.workspaceId]);
 
   async function handleCreate(event: React.FormEvent) {
     event.preventDefault();
     setMessage(null);
+    setError(null);
     const payload = {
       subjectType,
       title,
@@ -72,18 +82,20 @@ export default function CatalogPage() {
       setFactsText('');
       setMessage(`Created ${subject.subjectType}: ${subject.title}`);
     } catch (err) {
-      const localRecord: MarketingSubjectRecord = {
-        ...payload,
-        id: `local-${Date.now()}`,
-        workspaceId: activeWorkspace.workspaceId,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      setSubjects((prev) => [localRecord, ...prev]);
-      setTitle('');
-      setMessage(
-        err instanceof ApiClientError ? err.message : 'Added to local preview catalog'
-      );
+      if (!authenticated && !(err instanceof ApiClientError)) {
+        const localRecord: MarketingSubjectRecord = {
+          ...payload,
+          id: `local-${Date.now()}`,
+          workspaceId: activeWorkspace.workspaceId,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        setSubjects((prev) => [localRecord, ...prev]);
+        setTitle('');
+        setMessage('Added to local preview catalog');
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to create marketing subject');
     }
   }
 
@@ -124,6 +136,12 @@ export default function CatalogPage() {
           </button>
         ))}
       </div>
+
+      {error ? (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-900">
+          {error}
+        </div>
+      ) : null}
 
       {message ? (
         <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-2 text-xs text-sky-900">

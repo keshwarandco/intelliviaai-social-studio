@@ -1,0 +1,107 @@
+export interface CredentialFieldSpec {
+  key: string;
+  label: string;
+  required: boolean;
+  secret?: boolean;
+  placeholder?: string;
+}
+
+export const INTEGRATION_PROVIDER_OPTIONS = [
+  'meta',
+  'linkedin',
+  'google_business',
+  'youtube',
+  'x_twitter',
+  'meta_whatsapp_cloud',
+  'twilio_sms',
+  'smsgatewayhub_dlt',
+  'msg91_dlt',
+  'resend_email',
+  'web_push',
+  'openai',
+  'anthropic',
+  'google_gemini',
+  'runway',
+] as const;
+
+export const PROVIDER_CREDENTIAL_FIELDS: Record<string, CredentialFieldSpec[]> = {
+  openai: [{ key: 'apiKey', label: 'OpenAI API Key', required: true, secret: true, placeholder: 'sk-...' }],
+  anthropic: [{ key: 'apiKey', label: 'Anthropic API Key', required: true, secret: true, placeholder: 'sk-ant-...' }],
+  google_gemini: [{ key: 'apiKey', label: 'Gemini API Key', required: true, secret: true, placeholder: 'AIza...' }],
+  runway: [{ key: 'apiKey', label: 'Runway API Key', required: true, secret: true, placeholder: 'rw-...' }],
+  meta: [
+    { key: 'accessToken', label: 'Meta System User / Page Access Token', required: true, secret: true, placeholder: 'EAAG...' },
+    { key: 'pageId', label: 'Facebook Page ID', required: true, placeholder: '1029384756' },
+    { key: 'igUserId', label: 'Instagram Business User ID (optional)', required: false, placeholder: '178414...' },
+  ],
+  linkedin: [
+    { key: 'accessToken', label: 'LinkedIn Access Token', required: true, secret: true },
+    { key: 'authorUrn', label: 'Author URN', required: true, placeholder: 'urn:li:organization:12345' },
+  ],
+  google_business: [
+    { key: 'accessToken', label: 'Google OAuth Access Token', required: true, secret: true },
+    { key: 'locationName', label: 'Location Resource Name', required: true, placeholder: 'accounts/123/locations/456' },
+  ],
+  youtube: [{ key: 'accessToken', label: 'YouTube OAuth Access Token', required: true, secret: true }],
+  x_twitter: [{ key: 'accessToken', label: 'X OAuth 2.0 Access Token', required: true, secret: true }],
+  meta_whatsapp_cloud: [
+    { key: 'accessToken', label: 'WhatsApp Cloud Access Token', required: true, secret: true },
+    { key: 'phoneNumberId', label: 'Phone Number ID', required: true, placeholder: '10987654321' },
+  ],
+  twilio_sms: [
+    { key: 'accountSid', label: 'Twilio Account SID', required: true, placeholder: 'AC...' },
+    { key: 'authToken', label: 'Twilio Auth Token', required: true, secret: true },
+    { key: 'from', label: 'From Number (E.164)', required: true, placeholder: '+15551234567' },
+  ],
+  smsgatewayhub_dlt: [
+    { key: 'apiKey', label: 'SMSGatewayHub API Key', required: true, secret: true },
+    { key: 'senderHeader', label: 'TRAI Sender Header', required: true, placeholder: 'INTLVA' },
+    { key: 'dltEntityId', label: 'DLT Entity ID', required: true, placeholder: '110100000001' },
+  ],
+  msg91_dlt: [
+    { key: 'apiKey', label: 'MSG91 Auth Key', required: true, secret: true },
+    { key: 'senderHeader', label: 'TRAI Sender Header', required: true, placeholder: 'INTLVA' },
+    { key: 'dltEntityId', label: 'DLT Entity ID', required: true, placeholder: '110100000001' },
+  ],
+  resend_email: [
+    { key: 'apiKey', label: 'Resend API Key', required: true, secret: true, placeholder: 're_...' },
+    { key: 'fromEmail', label: 'Verified From Email', required: true, placeholder: 'studio@yourdomain.com' },
+  ],
+  web_push: [
+    { key: 'publicKey', label: 'VAPID Public Key', required: true },
+    { key: 'privateKey', label: 'VAPID Private Key', required: true, secret: true },
+  ],
+};
+
+export function getProviderCredentialFields(provider: string): CredentialFieldSpec[] {
+  return PROVIDER_CREDENTIAL_FIELDS[provider] ?? [
+    { key: 'apiKey', label: 'API Key / Token', required: true, secret: true },
+  ];
+}
+
+export function buildValidatedSecrets(
+  provider: string,
+  authMode: 'platform_managed' | 'oauth_managed' | 'byo_app_credentials' | 'system_user_token',
+  values: Record<string, string>
+): { ok: true; secrets?: Record<string, string> } | { ok: false; error: string } {
+  const fields = getProviderCredentialFields(provider);
+  const secrets: Record<string, string> = {};
+
+  for (const field of fields) {
+    const trimmed = (values[field.key] ?? '').trim();
+    if (trimmed.length > 0) {
+      secrets[field.key] = trimmed;
+    } else if (
+      field.required &&
+      authMode !== 'platform_managed' &&
+      authMode !== 'oauth_managed'
+    ) {
+      return { ok: false, error: `${field.label} is required for ${provider} (${authMode}).` };
+    }
+  }
+
+  return {
+    ok: true,
+    secrets: Object.keys(secrets).length > 0 ? secrets : undefined,
+  };
+}

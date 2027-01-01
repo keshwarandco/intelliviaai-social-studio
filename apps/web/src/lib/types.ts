@@ -103,6 +103,14 @@ export interface SocialPostRecord {
   updatedAt: string;
 }
 
+export type IntegrationHealthStatus =
+  | 'HEALTHY'
+  | 'TOKEN_EXPIRED'
+  | 'REFRESH_REQUIRED'
+  | 'DEGRADED'
+  | 'UNHEALTHY'
+  | 'UNCONFIGURED';
+
 export interface IntegrationRecord {
   id: string;
   workspaceId: string;
@@ -111,42 +119,101 @@ export interface IntegrationRecord {
   isByok: boolean;
   accountExternalId?: string;
   accountName?: string;
-  status: 'active' | 'expired' | 'revoked' | 'error';
+  status: 'active' | 'disconnected' | 'error' | 'pending_review';
   hasSecrets: boolean;
   configuredSecretKeys: string[];
-  healthStatus: 'healthy' | 'degraded' | 'expiring_soon' | 'unhealthy' | 'unknown';
+  healthStatus: IntegrationHealthStatus;
   lastCheckedAt?: string;
   lastError?: string;
   capabilities: {
-    analyticsEnabled: boolean;
-    publishingEnabled: boolean;
-    notes?: string;
+    analyticsRead: boolean;
+    organicPosting?: boolean;
+    pushAudience?: 'outbound_customer';
   };
+}
+
+export interface IndiaGstSummaryRecord {
+  baseAmountPaise: number;
+  gstAmountPaise: number;
+  totalPaise: number;
+  sacCode: string;
+  cgstPaise?: number;
+  sgstPaise?: number;
+  igstPaise?: number;
 }
 
 export interface CheckoutSessionRecord {
   gateway: PaymentGatewayType;
-  currency: SupportedCurrency;
+  providerReferenceId: string;
   checkoutUrl?: string;
-  sessionId?: string;
-  orderId?: string;
-  amountMajor: number;
-  taxLabel: string;
-  gstSummary?: {
-    taxRatePercent: number;
-    sacCode: string;
-    totalMajor: number;
-  };
+  currency: SupportedCurrency;
+  baseAmountMinor: number;
+  totalAmountMinor: number;
+  creditsGranted: number;
+  planCode: string;
+  billingCycle: 'monthly' | 'annual';
+  taxSystem: 'stripe_tax' | 'india_gst';
+  gstSummary?: IndiaGstSummaryRecord;
+}
+
+export interface ClaimAuditRecord {
+  passed: boolean;
+  violations: string[];
+  matchedFacts: string[];
+  unmatchedFacts: string[];
+  disclaimerAppended: boolean;
+  outputWithDisclaimer: string;
 }
 
 export interface AiCopyVariation {
-  headline?: string;
+  headline: string;
   body: string;
-  cta?: string;
+  cta: string;
   hashtags: string[];
-  claimGuardFlags: string[];
-  disclaimerAppended: boolean;
-  aiDisclosureAdded: boolean;
+  outputWithDisclaimer: string;
+  isAiGenerated: true;
+  claimAudit: ClaimAuditRecord;
+}
+
+export interface AiCopyResponse {
+  workspaceId: string;
+  organizationId: string;
+  subjectId?: string;
+  channel: string;
+  locale: string;
+  provider: string;
+  model: string;
+  isByok: boolean;
+  isAiGenerated: true;
+  costCredits: number;
+  idempotencyKey: string;
+  claimAudit: ClaimAuditRecord;
+  variations: AiCopyVariation[];
+  attempts: Array<{ provider: string; ok: boolean; error?: string }>;
+}
+
+export interface AiImageResponse {
+  mode: 'edge_poster' | 'gemini_visual';
+  workspaceId: string;
+  subjectId?: string;
+  format: AspectRatio;
+  dimensions: { width: number; height: number };
+  mediaUrl: string;
+  isAiGenerated: boolean;
+  costCredits: number;
+  provider?: string;
+  model?: string;
+  mimeType?: string;
+}
+
+export interface PresignedUploadResponse {
+  uploadUrl: string;
+  method: 'PUT';
+  objectKey: string;
+  publicUrl?: string;
+  headers: { 'Content-Type': string; 'Content-Length': string };
+  expiresInSeconds: number;
+  expiresAt: string;
 }
 
 export type {

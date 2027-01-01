@@ -56,6 +56,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     const token = apiClient.getAccessToken();
     if (!token) {
       setAuthenticated(false);
+      setBillingSummary(null);
       return;
     }
 
@@ -73,9 +74,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         setAuthenticated(true);
         const summary = await apiClient.getBillingSummary().catch(() => null);
         setBillingSummary(summary);
+      } else {
+        setAuthenticated(false);
+        setBillingSummary(null);
       }
     } catch {
       setAuthenticated(false);
+      setBillingSummary(null);
     } finally {
       setLoading(false);
     }
@@ -90,6 +95,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       setActiveId(workspaceId);
       apiClient.setActiveWorkspaceId(workspaceId);
       if (authenticated) {
+        setBillingSummary(null);
         void apiClient.getBillingSummary().then(setBillingSummary).catch(() => setBillingSummary(null));
       }
     },
@@ -109,25 +115,26 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [workspaces, activeId]
   );
 
-  const fallbackBilling: BillingSummary = useMemo(() => {
+  const resolvedBilling: BillingSummary | null = useMemo(() => {
+    if (authenticated) {
+      return billingSummary;
+    }
     const profile = getRegulationProfile(activeWorkspace.country);
-    return (
-      billingSummary ?? {
-        organizationId: activeWorkspace.organizationId,
-        gateway: profile.paymentGateway,
-        currency: profile.currency,
-        creditBalance: 1200,
-        planCode: 'growth',
-        subscriptionStatus: 'active',
-      }
-    );
-  }, [activeWorkspace, billingSummary]);
+    return {
+      organizationId: activeWorkspace.organizationId,
+      gateway: profile.paymentGateway,
+      currency: profile.currency,
+      creditBalance: 1200,
+      planCode: 'growth',
+      subscriptionStatus: 'active',
+    };
+  }, [authenticated, activeWorkspace, billingSummary]);
 
   const value = useMemo<WorkspaceContextValue>(
     () => ({
       workspaces,
       activeWorkspace,
-      billingSummary: fallbackBilling,
+      billingSummary: resolvedBilling,
       authenticated,
       loading,
       setActiveWorkspaceId,
@@ -137,7 +144,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [
       workspaces,
       activeWorkspace,
-      fallbackBilling,
+      resolvedBilling,
       authenticated,
       loading,
       setActiveWorkspaceId,

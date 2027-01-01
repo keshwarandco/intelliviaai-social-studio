@@ -48,9 +48,11 @@ export default function DashboardOverviewPage() {
         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <p className="text-xs font-medium text-slate-500">Org Pooled Credits</p>
           <p className="mt-1 text-2xl font-bold text-slate-900">
-            {billingSummary?.creditBalance ?? 0}
+            {billingSummary ? billingSummary.creditBalance : '—'}
           </p>
-          <p className="mt-1 text-xs text-slate-500">Plan: {billingSummary?.planCode ?? 'growth'}</p>
+          <p className="mt-1 text-xs text-slate-500">
+            Plan: {billingSummary ? billingSummary.planCode : 'Restricted / Unavailable'}
+          </p>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
           <p className="text-xs font-medium text-slate-500">Payment & Tax Router</p>

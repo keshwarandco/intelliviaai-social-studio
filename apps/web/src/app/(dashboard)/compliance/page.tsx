@@ -1,20 +1,28 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { TARGET_COUNTRIES, getRegulationProfile } from '@intellivia/shared';
 import { apiClient, ApiClientError } from '../../../lib/api-client';
 import { useWorkspace } from '../../../lib/workspace-context';
 import { RoleGate } from '../../../components/guard/role-gate';
 
 export default function CompliancePage() {
-  const { activeWorkspace } = useWorkspace();
+  const { activeWorkspace, authenticated } = useWorkspace();
   const [dsarEmail, setDsarEmail] = useState('');
   const [dsarResult, setDsarResult] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDsarEmail('');
+    setDsarResult(null);
+    setError(null);
+  }, [activeWorkspace.workspaceId, authenticated]);
 
   async function handleDsar(action: 'export' | 'erase') {
     setDsarResult(null);
+    setError(null);
     if (!dsarEmail.trim()) {
-      setDsarResult('Enter a contact email to run a DSAR request.');
+      setError('Enter a contact email to run a DSAR request.');
       return;
     }
     try {
@@ -24,7 +32,11 @@ export default function CompliancePage() {
           : await apiClient.eraseDsar({ email: dsarEmail.trim() });
       setDsarResult(`${action.toUpperCase()} completed: ${JSON.stringify(res)}`);
     } catch (err) {
-      setDsarResult(err instanceof ApiClientError ? err.message : 'DSAR request staged');
+      if (!authenticated && !(err instanceof ApiClientError)) {
+        setDsarResult('Preview: connect live API to execute DSAR requests.');
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'DSAR request failed');
     }
   }
 
@@ -110,6 +122,11 @@ export default function CompliancePage() {
               Execute Erasure (Anonymize PII)
             </button>
           </div>
+          {error ? (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900">
+              {error}
+            </div>
+          ) : null}
           {dsarResult ? (
             <pre className="overflow-x-auto rounded-lg bg-slate-900 p-3 text-[11px] text-slate-100">
               {dsarResult}

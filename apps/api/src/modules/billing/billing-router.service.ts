@@ -138,7 +138,7 @@ export class BillingRouterService {
 
   private resolveRedirectUrl(candidate: string | undefined, status: 'success' | 'canceled'): string {
     if (!candidate) {
-      return `${this.webBaseUrl}/settings/billing?status=${status}`;
+      return `${this.webBaseUrl}/billing?status=${status}`;
     }
     let parsedUrl: URL;
     try {

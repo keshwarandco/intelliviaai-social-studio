@@ -46,6 +46,8 @@ export interface ApprovalActionBarProps {
   role: WorkspaceRole;
   postStatus: PublicationState;
   onApprove: () => void;
+  onApproveOnly?: () => void;
+  onSchedule?: () => void;
   onRequestChanges?: () => void;
   loading?: boolean;
 }
@@ -54,11 +56,15 @@ export function ApprovalActionBar({
   role,
   postStatus,
   onApprove,
+  onApproveOnly,
+  onSchedule,
   onRequestChanges,
   loading = false,
 }: ApprovalActionBarProps) {
   const canApprove = roleHasPermission(role, 'social:approve');
+  const canSchedule = canApprove || roleHasPermission(role, 'social:publish');
   const isPending = postStatus === 'PENDING_APPROVAL';
+  const isApproved = postStatus === 'APPROVED';
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
@@ -68,7 +74,7 @@ export function ApprovalActionBar({
       </div>
 
       {canApprove && isPending ? (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {onRequestChanges ? (
             <button
               type="button"
@@ -79,15 +85,34 @@ export function ApprovalActionBar({
               Request Changes
             </button>
           ) : null}
+          {onApproveOnly ? (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={onApproveOnly}
+              className="rounded-md border border-emerald-600 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+            >
+              Approve Only
+            </button>
+          ) : null}
           <button
             type="button"
             disabled={loading}
             onClick={onApprove}
             className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
           >
-            {loading ? 'Approving...' : 'Approve & Schedule'}
+            {loading ? 'Processing...' : 'Approve & Schedule'}
           </button>
         </div>
+      ) : canSchedule && isApproved && onSchedule ? (
+        <button
+          type="button"
+          disabled={loading}
+          onClick={onSchedule}
+          className="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
+        >
+          {loading ? 'Scheduling...' : 'Schedule Approved Post'}
+        </button>
       ) : (
         <span className="text-xs text-slate-500">
           {isPending ? 'Awaiting client approver sign-off' : 'No approval action required'}
