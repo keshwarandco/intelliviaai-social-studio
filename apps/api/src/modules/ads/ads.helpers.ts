@@ -1,6 +1,7 @@
-import type { AdPlatform } from '@intellivia/shared';
+import type { AdCreativeInput, AdPlatform } from '@intellivia/shared';
 import type { EnqueueOutboxEventInput } from '../../models/outbox-event.model.js';
 import type { IntegrationProvider } from '../../models/workspace-integration.model.js';
+import type { StoredSocialPost } from '../social/social-post.store.js';
 import {
   IntegrationError,
   type PublicWorkspaceIntegration,
@@ -19,7 +20,7 @@ export interface AdsIntegrationsPort {
     integrationId: string,
     options?: { allowPlatformFallback?: boolean }
   ): Promise<ResolvedProviderCredentials>;
-  listIntegrations?(
+  listIntegrations(
     workspaceId: string,
     options?: { provider?: IntegrationProvider }
   ): Promise<PublicWorkspaceIntegration[]>;
@@ -37,20 +38,18 @@ export async function assertAdPlatformIntegrationConfigured(
 ): Promise<void> {
   try {
     if (integrationId) {
-      if (integrationsService.listIntegrations) {
-        const matching = await integrationsService.listIntegrations(workspaceId, {
-          provider: platform,
-        });
-        const activeMatch = matching.find(
-          (item) => item.id === integrationId && item.status === 'active'
+      const matching = await integrationsService.listIntegrations(workspaceId, {
+        provider: platform,
+      });
+      const activeMatch = matching.find(
+        (item) => item.id === integrationId && item.status === 'active'
+      );
+      if (!activeMatch) {
+        throw new AdsError(
+          412,
+          `Active ${platform} ad account integration ${integrationId} is not configured`,
+          'INTEGRATION_NOT_CONFIGURED'
         );
-        if (!activeMatch) {
-          throw new AdsError(
-            412,
-            `Active ${platform} ad account integration ${integrationId} is not configured`,
-            'INTEGRATION_NOT_CONFIGURED'
-          );
-        }
       }
       if (integrationsService.resolveCredentialsByIntegrationId) {
         await integrationsService.resolveCredentialsByIntegrationId(workspaceId, integrationId, {
@@ -139,5 +138,16 @@ export function buildCampaignStatusUpdateOutboxEvent(input: {
         : {}),
       ...(latestMetrics ? { latestMetrics } : {}),
     },
+  };
+}
+
+export function buildBoostCreative(post: Pick<StoredSocialPost, 'title' | 'caption' | 'mediaUrls'>): AdCreativeInput {
+  const rawMediaUrl = post.mediaUrls?.[0]?.trim();
+  const mediaUrl =
+    rawMediaUrl && rawMediaUrl.length > 0 && rawMediaUrl.length <= 2048 ? rawMediaUrl : undefined;
+  return {
+    ...(post.title ? { headline: post.title.slice(0, 160) } : {}),
+    primaryText: post.caption.slice(0, 2000),
+    ...(mediaUrl ? { mediaUrl } : {}),
   };
 }

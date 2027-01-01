@@ -130,6 +130,26 @@ function mapMongoDaily(doc: LeanDaily): StoredAdMetricsDaily {
   };
 }
 
+function buildUpdateOperators(patch: AdCampaignPatch): mongoose.UpdateQuery<AdCampaignDoc> {
+  const setFields: Record<string, unknown> = {};
+  const unsetFields: Record<string, 1> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) {
+      unsetFields[key] = 1;
+    } else {
+      setFields[key] = value;
+    }
+  }
+  const update: mongoose.UpdateQuery<AdCampaignDoc> = {};
+  if (Object.keys(setFields).length > 0) {
+    update.$set = setFields;
+  }
+  if (Object.keys(unsetFields).length > 0) {
+    update.$unset = unsetFields;
+  }
+  return update;
+}
+
 export class MongoAdsStore implements AdCampaignStore {
   async listByWorkspace(workspaceId: string): Promise<StoredAdCampaign[]> {
     if (!isValidObjectIdValue(workspaceId)) return [];
@@ -144,6 +164,18 @@ export class MongoAdsStore implements AdCampaignStore {
   }
 
   async create(input: CreateAdCampaignRecord): Promise<StoredAdCampaign> {
+    if (input.subjectId !== undefined && !isValidObjectIdValue(input.subjectId)) {
+      throw new AdsError(400, 'Invalid subjectId', 'VALIDATION_ERROR');
+    }
+    if (
+      input.boostedSocialPostId !== undefined &&
+      !isValidObjectIdValue(input.boostedSocialPostId)
+    ) {
+      throw new AdsError(400, 'Invalid boostedSocialPostId', 'VALIDATION_ERROR');
+    }
+    if (input.createdByUserId !== undefined && !isValidObjectIdValue(input.createdByUserId)) {
+      throw new AdsError(400, 'Invalid createdByUserId', 'VALIDATION_ERROR');
+    }
     const created = await AdCampaignModel.create({
       ...input,
       ...(input.subjectId ? { subjectId: input.subjectId } : {}),
@@ -161,7 +193,7 @@ export class MongoAdsStore implements AdCampaignStore {
     if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(campaignId)) return null;
     const updated = await AdCampaignModel.findOneAndUpdate(
       { workspaceId, _id: campaignId },
-      { $set: patch },
+      buildUpdateOperators(patch),
       { new: true }
     ).lean();
     return updated ? mapMongoCampaign(updated) : null;
@@ -176,7 +208,7 @@ export class MongoAdsStore implements AdCampaignStore {
     if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(campaignId)) return null;
     const updated = await AdCampaignModel.findOneAndUpdate(
       { workspaceId, _id: campaignId, status: expectedStatus },
-      { $set: patch },
+      buildUpdateOperators(patch),
       { new: true }
     ).lean();
     return updated ? mapMongoCampaign(updated) : null;
@@ -254,6 +286,9 @@ export class InMemoryAdsStore implements AdCampaignStore {
       latestMetrics: patch.latestMetrics ? { ...patch.latestMetrics } : { ...existing.latestMetrics },
       updatedAt: new Date(),
     });
+    if ('pauseReason' in patch && patch.pauseReason === undefined) {
+      delete updated.pauseReason;
+    }
     this.campaigns.set(campaignId, updated);
     return cloneCampaign(updated);
   }

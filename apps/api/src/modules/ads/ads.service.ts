@@ -10,9 +10,11 @@ import {
   enqueueOutboxEvent,
   type EnqueueOutboxEventInput,
 } from '../../models/outbox-event.model.js';
+import { isValidObjectIdValue } from '../../plugins/tenant-plugin.js';
 import { MongoSocialPostStore, type SocialPostStore } from '../social/social-post.store.js';
 import {
   assertAdPlatformIntegrationConfigured,
+  buildBoostCreative,
   buildCampaignLaunchOutboxEvent,
   buildCampaignStatusUpdateOutboxEvent,
   type AdsIntegrationsPort,
@@ -128,6 +130,9 @@ export class AdsService {
 
   async createCampaign(ctx: AdsActorContext, rawInput: unknown): Promise<PublicAdCampaign> {
     const parsed: AdCampaignCreateInput = AdCampaignCreateSchema.parse(rawInput);
+    if (parsed.subjectId !== undefined && !isValidObjectIdValue(parsed.subjectId)) {
+      throw new AdsError(400, 'Invalid subjectId', 'VALIDATION_ERROR');
+    }
     const startAt = parsed.startAt ? new Date(parsed.startAt) : undefined;
     const endAt = parsed.endAt ? new Date(parsed.endAt) : undefined;
     assertCampaignCrossFieldRules({
@@ -235,11 +240,7 @@ export class AdsService {
       maxCpaMinor: parsed.maxCpaMinor,
       targetCountries: parsed.targetCountries,
       targeting: parsed.targeting ?? { interests: [], keywords: [] },
-      creative: {
-        ...(post.title ? { headline: post.title.slice(0, 160) } : {}),
-        primaryText: post.caption.slice(0, 2000),
-        ...(post.mediaUrls[0] ? { mediaUrl: post.mediaUrls[0] } : {}),
-      },
+      creative: buildBoostCreative(post),
       startAt,
       endAt,
       status: 'LAUNCH_QUEUED',

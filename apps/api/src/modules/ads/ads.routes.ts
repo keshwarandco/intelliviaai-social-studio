@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
+import mongoose from 'mongoose';
 import { ZodError } from 'zod';
 import { AdCampaignStatusPatchSchema } from '@intellivia/shared';
 import { requireWorkspaceAuth } from '../../plugins/auth-guard.js';
@@ -23,6 +24,16 @@ async function handleRouteError(reply: FastifyReply, err: unknown): Promise<void
         path: issue.path.join('.'),
         message: issue.message,
       })),
+    });
+    return;
+  }
+  if (
+    err instanceof mongoose.Error.ValidationError ||
+    err instanceof mongoose.Error.CastError
+  ) {
+    await reply.code(400).send({
+      error: err.message,
+      code: 'VALIDATION_ERROR',
     });
     return;
   }

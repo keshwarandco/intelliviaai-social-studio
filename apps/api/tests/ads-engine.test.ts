@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
 import mongoose from 'mongoose';
@@ -23,7 +23,7 @@ import { InMemoryBillingStore } from '../src/modules/billing/billing.store.js';
 import { registerBillingRoutes } from '../src/modules/billing/billing.routes.js';
 import type { EnqueueOutboxEventInput } from '../src/models/outbox-event.model.js';
 import { AdsService, AdsError } from '../src/modules/ads/ads.service.js';
-import { InMemoryAdsStore } from '../src/modules/ads/ads.store.js';
+import { InMemoryAdsStore, MongoAdsStore } from '../src/modules/ads/ads.store.js';
 import { registerAdsRoutes } from '../src/modules/ads/ads.routes.js';
 
 const TEST_VAULT_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -75,6 +75,7 @@ describe('Paid Ads Engine (Models, AdsService, CPA Guardrails & Routes)', () => 
   const appsToClose: Array<{ close: () => Promise<void> }> = [];
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     while (appsToClose.length > 0) {
       await appsToClose.pop()?.close();
     }
@@ -895,5 +896,123 @@ describe('Paid Ads Engine (Models, AdsService, CPA Guardrails & Routes)', () => 
     });
     expect(resumeRes.statusCode).toBe(200);
     expect(resumeRes.json().campaign.status).toBe('ACTIVE');
+  });
+
+  it('MongoAdsStore emits $unset pauseReason on undefined and POST /api/v1/ads/campaigns rejects malformed subjectId with 400', async () => {
+    const wsId = new mongoose.Types.ObjectId().toHexString();
+    const orgId = new mongoose.Types.ObjectId().toHexString();
+    const cmpId = new mongoose.Types.ObjectId().toHexString();
+    const now = new Date();
+
+    const fakeDoc = {
+      _id: new mongoose.Types.ObjectId(cmpId),
+      workspaceId: new mongoose.Types.ObjectId(wsId),
+      organizationId: new mongoose.Types.ObjectId(orgId),
+      platform: 'meta_ads',
+      name: 'Spy Campaign',
+      objective: 'LEAD_GENERATION',
+      currency: 'GBP',
+      dailyBudgetMinor: 5000,
+      targetCountries: ['GB'],
+      targeting: { interests: [], keywords: [] },
+      creative: {},
+      status: 'ACTIVE',
+      latestMetrics: {
+        spendMinor: 0,
+        impressions: 0,
+        clicks: 0,
+        conversions: 0,
+        revenueMinor: 0,
+        cpcMinor: 0,
+        cpmMinor: 0,
+        ctrPercent: 0,
+        cplMinor: 0,
+        roas: 0,
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const findOneAndUpdateSpy = vi
+      .spyOn(AdCampaignModel, 'findOneAndUpdate')
+      .mockImplementation(() => ({ lean: async () => fakeDoc }) as unknown as ReturnType<typeof AdCampaignModel.findOneAndUpdate>);
+
+    const mongoStore = new MongoAdsStore();
+    await mongoStore.updateById(wsId, cmpId, {
+      status: 'ACTIVE',
+      pauseReason: undefined,
+    });
+    expect(findOneAndUpdateSpy).toHaveBeenCalledTimes(1);
+    const updateByIdArg = findOneAndUpdateSpy.mock.calls[0]?.[1] as Record<string, Record<string, unknown>>;
+    expect(updateByIdArg.$set).toEqual({ status: 'ACTIVE' });
+    expect(updateByIdArg.$set).not.toHaveProperty('pauseReason');
+    expect(updateByIdArg.$unset).toEqual({ pauseReason: 1 });
+
+    await mongoStore.updateByIdIfStatus(wsId, cmpId, 'PAUSED', {
+      status: 'ACTIVE',
+      pauseReason: undefined,
+    });
+    expect(findOneAndUpdateSpy).toHaveBeenCalledTimes(2);
+    const updateIfStatusArg = findOneAndUpdateSpy.mock.calls[1]?.[1] as Record<string, Record<string, unknown>>;
+    expect(updateIfStatusArg.$set).toEqual({ status: 'ACTIVE' });
+    expect(updateIfStatusArg.$set).not.toHaveProperty('pauseReason');
+    expect(updateIfStatusArg.$unset).toEqual({ pauseReason: 1 });
+
+    const harness = setupHarness();
+    await harness.integrationsService.createIntegration(harness.wsAId, {
+      provider: 'meta_ads',
+      authMode: 'system_user_token',
+      accountExternalId: 'act_777',
+      secrets: { accessToken: 'tok-777', adAccountId: 'act_777' },
+    });
+    const app = await buildAdsTestApp(harness);
+    const managerToken = await signAccessToken(
+      { userId: harness.managerId, organizationId: harness.orgId, defaultWorkspaceId: harness.wsAId },
+      TEST_JWT_SECRET
+    );
+
+    const badSubjectRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/ads/campaigns',
+      headers: {
+        authorization: `Bearer ${managerToken}`,
+        'x-workspace-id': harness.wsAId,
+      },
+      payload: {
+        platform: 'meta_ads',
+        subjectId: 'subj-1',
+        name: 'Malformed Subject Campaign',
+        objective: 'LEAD_GENERATION',
+        currency: 'GBP',
+        dailyBudgetMinor: 4000,
+        targetCountries: ['GB'],
+      },
+    });
+    expect(badSubjectRes.statusCode).toBe(400);
+    expect(badSubjectRes.json()).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      error: 'Invalid subjectId',
+    });
+
+    const validSubjectId = new mongoose.Types.ObjectId().toHexString();
+    const okSubjectRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/ads/campaigns',
+      headers: {
+        authorization: `Bearer ${managerToken}`,
+        'x-workspace-id': harness.wsAId,
+      },
+      payload: {
+        platform: 'meta_ads',
+        subjectId: validSubjectId,
+        name: 'Valid Subject Campaign',
+        objective: 'LEAD_GENERATION',
+        currency: 'GBP',
+        dailyBudgetMinor: 4000,
+        targetCountries: ['GB'],
+      },
+    });
+    expect(okSubjectRes.statusCode).toBe(201);
+    expect(okSubjectRes.json().campaign.subjectId).toBe(validSubjectId);
   });
 });
