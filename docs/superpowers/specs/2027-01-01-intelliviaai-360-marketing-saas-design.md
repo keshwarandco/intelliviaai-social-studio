@@ -1,6 +1,7 @@
 # IntelliviaAI 360° Marketing Operating System — Enterprise SaaS Design Document
 
 **Date:** 2027-01-01  
+**Status:** Approved (`2027-01-01` — Ready for Implementation Planning)  
 **Target Repository:** `https://github.com/keshwarandco/intelliviaai-social-studio.git`  
 **Target Markets:** United Kingdom (UK), United States (US), Australia (AU), Canada (CA), Europe (EU), New Zealand (NZ), and India (IN)  
 **Target Users:** Businesses, Agencies, E-Commerce/D2C Brands, Individual Professionals (Doctors, Lawyers, Consultants, Coaches, Architects, Realtors), and Multi-Brand Enterprises across **Web** and **Mobile (iOS & Android)**.
@@ -27,7 +28,8 @@ The objective is to build **IntelliviaAI Social Studio** from the ground up as a
 7. **Zero-Rewrite Infrastructure Portability:** Develop safely within the current Lightsail server's memory envelope (`1.9 GiB` RAM) during Phase 1 via offloaded web/DB/storage/media, with Docker + 12-factor readiness for one-step migration to a dedicated server once functional.
 
 ### 2.2 Non-Goals
-- Modifying, importing code from, or sharing a runtime database with `bharat-properties-crm` or `mobile-crm-repo`. (Bharat Properties may later onboard purely as a standard SaaS tenant via public APIs/OAuth.)
+- Modifying, importing code from, or sharing a runtime database, MongoDB Atlas organization/cluster, URI, or credentials with `bharat-properties-crm` or `mobile-crm-repo`. (IntelliviaAI uses a brand-new dedicated `keshwarandco` MongoDB Atlas project; Bharat Properties may later onboard purely as a standard SaaS tenant via public APIs/OAuth.)
+- Installing or running a local `mongod` instance on the shared `1.9 GiB` Lightsail host (excluded to protect host RAM/I/O stability).
 - Rebuilding deep ERP/CRM back-office workflows (property inventory unit management, rent ledgers, conveyance deeds, sales commissions) inside IntelliviaAI.
 - Supporting unofficial/TOS-violating WhatsApp scraping (Baileys) as the primary multi-tenant enterprise SaaS messaging transport in Western markets; official **Meta WhatsApp Business Cloud API (Embedded Signup)** is the canonical multi-tenant transport.
 
@@ -44,7 +46,7 @@ The objective is to build **IntelliviaAI Social Studio** from the ground up as a
 
 ### 3.1 Clean Isolation & Git Workflow
 - All source code lives exclusively in `https://github.com/keshwarandco/intelliviaai-social-studio.git` (pushed directly to GitHub so development can continue cleanly from another MacBook without mixing into existing local CRM folders).
-- Strict environment isolation: separate single-region multi-AZ MongoDB Atlas database (`intellivia_saas`), separate Cloudflare R2 / AWS S3 bucket prefix (`intellivia-saas/`), and isolated Redis logical DB index `2` with `intellivia:*` key prefix (`[Architect's Call]`), verifying `maxmemory-policy = noeviction` on startup so BullMQ keys never evict and never collide with `bharat-crm-backend` queues (`bull:*`). Migration to Upstash/dedicated Redis requires only a `REDIS_URL` swap.
+- Strict environment isolation: brand-new dedicated `keshwarandco` MongoDB Atlas organization/project (`intellivia_saas` database, M0 Free Dev/Staging → Flex/M10+ Production; zero shared CRM clusters/URIs and zero local `mongod` on Lightsail), separate Cloudflare R2 / AWS S3 bucket prefix (`intellivia-saas/`), and isolated Redis logical DB index `2` with `intellivia:*` key prefix (`[Architect's Call]`), verifying `maxmemory-policy = noeviction` on startup so BullMQ keys never evict and never collide with `bharat-crm-backend` queues (`bull:*`). Migration to Upstash/dedicated Redis requires only a `REDIS_URL` swap.
 
 ### 3.2 Initial Shared-Server Budget (`13.126.211.51` Lightsail) -> Dedicated Migration Path
 The current Lightsail node has **2 vCPU and 1.9 GiB RAM** (with `bharat-crm-backend` consuming ~540 MB RSS and swap active). To keep `bharat-crm-backend` completely stable while developing IntelliviaAI:
@@ -53,7 +55,7 @@ The current Lightsail node has **2 vCPU and 1.9 GiB RAM** (with `bharat-crm-back
 | :--- | :--- | :--- | :--- |
 | **`apps/web` (SaaS Dashboard + Funnels)** | **Vercel** (`app.intelliviaai.com` + `go.intelliviaai.com`) | **0 MB** | Remains on Vercel CDN |
 | **`apps/mobile` (iOS / Android)** | **Expo EAS / Native Builds** | **0 MB** | App Store / Play Store |
-| **Database** | **Single-Region MongoDB Atlas** (`intellivia_saas` DB + `dataRegion` field) `[Architect's Call]` | **0 MB** | Dedicated Atlas M10+ / Regional Shards |
+| **Database** | **Brand-New `keshwarandco` MongoDB Atlas Project** (`intellivia_saas` DB; M0 Free Dev → Flex/M10+ Prod; zero CRM reuse; co-located AWS region in Phase 1 `[Architect's Call]` + `dataRegion`) | **0 MB** | Dedicated Atlas M10+ / Global Regional Shards |
 | **Media & Assets** | **Cloudflare R2 / AWS S3** (Presigned URLs) | **0 MB** | Same S3/R2 Bucket + CDN |
 | **Creative & Video Rendering** | **Vercel Edge (`@vercel/og`/Satori) / Cloudinary** + Gemini / Runway `[Architect's Call]` | **0 MB** | Dedicated Worker Pool |
 | **Redis (BullMQ + Rate Limits)** | **Lightsail Local Redis Logical DB `2`** (`intellivia:*`, `noeviction` checked) `[Architect's Call]` | **Shared (<15 MB)** | Dedicated Managed Redis / Upstash |
@@ -173,7 +175,7 @@ To market **any product, profession, or business** cleanly:
 
 ### 6.5 Global + India Regional Compliance, Privacy & Dual Billing Engine
 Driven by `CountryRegulationProfile` attached to each Workspace and each Contact's country/timezone (`GB`, `US`, `AU`, `CA`, `EU`, `NZ`, `IN`), plus **Single-Region Atlas + Application-Level Privacy Architecture** (`[Architect's Call]`):
-- **Data Residency & Privacy Readiness (`[Architect's Call]`):** Phase 1–3 runs on a single multi-AZ MongoDB Atlas cluster (`intellivia_saas`), encrypts sensitive fields/tokens at rest with AES-256-GCM, logs explicit consent/purpose (`ConsentRecord`), supports self-serve DSAR export and hard-delete/anonymization (`PrivacyRequest`), and stamps `Organization.dataRegion` (`uk-eu` | `us-ca` | `ap-au` | `in`) on creation so Phase 4 multi-region DB sharding requires no schema redesign.
+- **Data Residency, Isolation & Privacy Readiness (`[Architect's Call]`):** Phase 1–3 runs on a **brand-new dedicated `keshwarandco` MongoDB Atlas cluster** (`intellivia_saas`, completely separate from any Bharat Properties CRM database/cluster), co-located with the Lightsail AWS region in Phase 1 (`ap-south-1`, `~2–5 ms` latency; configurable via `MONGODB_URI` to `eu-west-2` London at cutover if desired), encrypts sensitive fields/tokens at rest with AES-256-GCM, logs explicit consent/purpose (`ConsentRecord`), supports self-serve DSAR export and hard-delete/anonymization (`PrivacyRequest`), and stamps `Organization.dataRegion` (`uk-eu` | `us-ca` | `ap-au` | `in`) on creation so Phase 4 multi-region DB sharding requires no schema redesign.
 
 | Market | Data Privacy & Consent | SMS / WhatsApp Transport & Rules | Email Rules | Billing & Tax (Locked Dual Router) |
 | :--- | :--- | :--- | :--- | :--- |
