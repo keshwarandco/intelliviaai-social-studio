@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { httpUrlSchema } from './common.js';
+import { httpUrlSchema, httpsPublicUrlSchema, isPublicHostname } from './common.js';
 
 export const FUNNEL_BLOCK_TYPES = [
   'hero',
@@ -65,46 +65,14 @@ export const CUSTOM_DOMAIN_PURPOSES = ['funnel', 'portal', 'blog'] as const;
 export type CustomDomainPurpose = (typeof CUSTOM_DOMAIN_PURPOSES)[number];
 export const CustomDomainPurposeSchema = z.enum(CUSTOM_DOMAIN_PURPOSES);
 
-const RESERVED_LOCAL_SUFFIXES = [
-  '.localhost',
-  '.local',
-  '.internal',
-  '.arpa',
-  '.lan',
-  '.home',
-  '.corp',
-  '.intranet',
-] as const;
-
 /**
  * Validates custom CNAME hostnames against SSRF, host-header injection,
  * internal/reserved TLDs, IPv4/IPv6 literals, and intelliviaai.com spoofing.
  */
 export function isValidCustomDomainHost(rawHost: string): boolean {
   const host = rawHost.trim().toLowerCase();
-  if (!host || host.length > 253) return false;
-  if (/[\s\x00-\x1f\x7f:/\\?#@[\]]/.test(host)) return false;
-  if (host === 'localhost' || host === 'intelliviaai.com' || host.endsWith('.intelliviaai.com')) {
-    return false;
-  }
-  if (RESERVED_LOCAL_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
-    return false;
-  }
-  // Reject dotted-quad IPv4 literals (and decimal/hex single-label forms caught below)
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-    return false;
-  }
-
-  const labels = host.split('.');
-  if (labels.length < 2) return false;
-
-  for (const label of labels) {
-    if (label.length < 1 || label.length > 63) return false;
-    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return false;
-  }
-
-  const tld = labels[labels.length - 1] ?? '';
-  return /^[a-z]{2,63}$/.test(tld) || /^xn--[a-z0-9]{2,59}$/.test(tld);
+  if (!isPublicHostname(host)) return false;
+  return host !== 'intelliviaai.com' && !host.endsWith('.intelliviaai.com');
 }
 
 export const CustomDomainCreateSchema = z.object({
@@ -122,7 +90,7 @@ export const CustomDomainCreateSchema = z.object({
 export type CustomDomainCreateInput = z.infer<typeof CustomDomainCreateSchema>;
 
 export const WebPushSubscribeSchema = z.object({
-  endpoint: httpUrlSchema,
+  endpoint: httpsPublicUrlSchema,
   keys: z.object({
     p256dh: z.string().trim().min(16).max(512),
     auth: z.string().trim().min(8).max(256),

@@ -700,6 +700,29 @@ describe('@intellivia/shared contracts', () => {
       })
     ).toThrow();
 
+    const badPushEndpoints = [
+      'http://fcm.googleapis.com/fcm/send/sub-123',
+      'https://127.0.0.1/push',
+      'https://169.254.169.254/latest/meta-data',
+      'https://localhost/push',
+      'https://[::1]/push',
+      'https://foo.internal/push',
+      'https://service.localdomain/push',
+      'https://user:pass@fcm.googleapis.com/push',
+    ];
+    for (const endpoint of badPushEndpoints) {
+      expect(() =>
+        WebPushSubscribeSchema.parse({
+          endpoint,
+          keys: {
+            p256dh: 'BOr9sW0examplePublicKeyValueForWebPush123456',
+            auth: 'authSecret1234',
+          },
+          consentGranted: true,
+        })
+      ).toThrow();
+    }
+
     expect(
       WebPushBroadcastSchema.parse({
         title: 'Flash Offer',
