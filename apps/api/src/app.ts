@@ -35,6 +35,8 @@ import { registerInboxRoutes } from './modules/inbox/inbox.routes.js';
 import type { InboxService } from './modules/inbox/inbox.service.js';
 import { registerJourneysRoutes } from './modules/journeys/journeys.routes.js';
 import type { JourneysService } from './modules/journeys/journeys.service.js';
+import { registerFunnelsRoutes } from './modules/funnels/funnels.routes.js';
+import type { FunnelsService } from './modules/funnels/funnels.service.js';
 import { registerLegacyRoutes } from './modules/legacy-bridge/legacy.routes.js';
 import type { LegacyService } from './modules/legacy-bridge/legacy.service.js';
 
@@ -71,6 +73,7 @@ export interface ApiAppDeps {
   messagingService: MessagingService;
   inboxService?: InboxService;
   journeysService?: JourneysService;
+  funnelsService?: FunnelsService;
   legacyService: LegacyService;
 }
 
@@ -180,6 +183,12 @@ export async function buildApiApp(deps: ApiAppDeps): Promise<FastifyInstance> {
   if (deps.journeysService) {
     registerJourneysRoutes(app, {
       journeysService: deps.journeysService,
+    });
+  }
+
+  if (deps.funnelsService) {
+    registerFunnelsRoutes(app, {
+      funnelsService: deps.funnelsService,
     });
   }
 

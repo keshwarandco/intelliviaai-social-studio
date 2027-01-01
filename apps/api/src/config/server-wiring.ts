@@ -20,7 +20,7 @@ import { createLiveIntegrationProbe } from '../modules/integrations/live-probe.j
 import { LegacyBridgeError, type LegacyChatResponder } from '../modules/legacy-bridge/legacy.errors.js';
 
 export { createLiveIntegrationProbe };
-export { createJourneysService } from './server-phase3-wiring.js';
+export { createFunnelsService, createJourneysService } from './server-phase3-wiring.js';
 
 const CHAT_TIMEOUT_MS = 15_000;
 

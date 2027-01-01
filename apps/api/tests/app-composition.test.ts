@@ -72,6 +72,12 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
       { method: 'POST', url: '/api/v1/messaging/send' },
       { method: 'GET', url: '/api/v1/journeys' },
       { method: 'POST', url: '/api/v1/journeys' },
+      { method: 'GET', url: '/api/v1/funnels' },
+      { method: 'POST', url: '/api/v1/funnels' },
+      { method: 'GET', url: '/api/v1/short-links' },
+      { method: 'POST', url: '/api/v1/short-links' },
+      { method: 'GET', url: '/api/v1/domains' },
+      { method: 'POST', url: '/api/v1/domains' },
       { method: 'POST', url: '/api/v1/compliance/dsar/export' },
       { method: 'GET', url: '/api/leads' },
     ];

@@ -31,6 +31,7 @@ import { MessagingService } from '../../src/modules/messaging/messaging.service.
 import { InMemoryMessagingStore } from '../../src/modules/messaging/messaging.store.js';
 import { InMemoryInboxStore, InboxService } from '../../src/modules/inbox/inbox.service.js';
 import { InMemoryJourneysStore, JourneysService } from '../../src/modules/journeys/journeys.service.js';
+import { FunnelsService, InMemoryFunnelsStore } from '../../src/modules/funnels/funnels.service.js';
 import { LegacyService } from '../../src/modules/legacy-bridge/legacy.service.js';
 import { createInMemoryLegacyStore } from '../../src/modules/legacy-bridge/legacy.memory-store.js';
 
@@ -239,6 +240,9 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     store: new InMemoryJourneysStore(),
     enqueueOutbox: async () => ({}),
   });
+  const funnelsService = new FunnelsService({
+    store: new InMemoryFunnelsStore({ defaultWorkspaceCountry: 'GB' }),
+  });
   const legacyService = new LegacyService({
     jwtSecret: TEST_JWT_SECRET,
     store: createInMemoryLegacyStore(),
@@ -275,6 +279,7 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     messagingService,
     inboxService,
     journeysService,
+    funnelsService,
     legacyService,
     ...overrides,
   };

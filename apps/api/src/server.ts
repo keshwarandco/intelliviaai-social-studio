@@ -10,6 +10,7 @@ import {
   createBullMqStatsProvider,
   createConversionsService,
   createEnvPlatformCredentials,
+  createFunnelsService,
   createInboxService,
   createJourneysService,
   createLegacyChatResponder,
@@ -162,6 +163,11 @@ export async function startApiServer(
       messagingService,
       inboxService,
       journeysService: createJourneysService(),
+      funnelsService: createFunnelsService({
+        rawEnv,
+        integrationsService,
+        conversionsService,
+      }),
       legacyService: new LegacyService({
         jwtSecret: env.JWT_SECRET,
         chatResponder: createLegacyChatResponder({ rawEnv, integrationsService }),
