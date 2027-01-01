@@ -2,6 +2,9 @@ import type { IntegrationProvider } from '../models/workspace-integration.model.
 import type { CreditLedgerLike } from '../modules/ai-studio/claim-guard.js';
 import { MongoAiMediaJobStore } from '../modules/ai-studio/ai-media-job.store.js';
 import { VideoStudioService } from '../modules/ai-studio/video-studio.service.js';
+import { AdsService } from '../modules/ads/ads.service.js';
+import { MongoAdsStore } from '../modules/ads/ads.store.js';
+import { MongoSocialPostStore } from '../modules/social/social-post.store.js';
 import type {
   IntegrationsService,
   PlatformCredentialsProvider,
@@ -252,5 +255,22 @@ export function createVideoStudioService(options: {
     creditLedgerService: options.creditLedgerService,
     jobStore: new MongoAiMediaJobStore(),
     fetchImpl: options.fetchImpl,
+  });
+}
+
+/**
+ * Instantiates AdsService backed by MongoAdsStore and MongoSocialPostStore.
+ * Never connects CreditLedger because paid ad spend bills directly to client ad accounts.
+ */
+export function createAdsService(options: {
+  integrationsService: Pick<
+    IntegrationsService,
+    'resolveProviderCredentials' | 'resolveCredentialsByIntegrationId' | 'listIntegrations'
+  >;
+}): AdsService {
+  return new AdsService({
+    store: new MongoAdsStore(),
+    socialPostStore: new MongoSocialPostStore(),
+    integrationsService: options.integrationsService,
   });
 }

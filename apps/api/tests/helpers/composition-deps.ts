@@ -21,6 +21,8 @@ import { VideoStudioService } from '../../src/modules/ai-studio/video-studio.ser
 import { InMemoryAiMediaJobStore } from '../../src/modules/ai-studio/ai-media-job.store.js';
 import { SocialPostService } from '../../src/modules/social/social-post.service.js';
 import { InMemorySocialPostStore } from '../../src/modules/social/social-post.store.js';
+import { AdsService } from '../../src/modules/ads/ads.service.js';
+import { InMemoryAdsStore } from '../../src/modules/ads/ads.store.js';
 import { MessagingService } from '../../src/modules/messaging/messaging.service.js';
 import { InMemoryMessagingStore } from '../../src/modules/messaging/messaging.store.js';
 import { LegacyService } from '../../src/modules/legacy-bridge/legacy.service.js';
@@ -197,8 +199,15 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     creditLedgerService: creditLedger,
     jobStore: new InMemoryAiMediaJobStore(),
   });
+  const socialPostStore = new InMemorySocialPostStore();
   const socialPostService = new SocialPostService({
-    store: new InMemorySocialPostStore(),
+    store: socialPostStore,
+    enqueueOutbox: async () => ({}),
+  });
+  const adsService = new AdsService({
+    store: new InMemoryAdsStore(),
+    socialPostStore,
+    integrationsService,
     enqueueOutbox: async () => ({}),
   });
   const messagingService = new MessagingService({
@@ -238,6 +247,7 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     creativeStudioService,
     videoStudioService,
     socialPostService,
+    adsService,
     messagingService,
     legacyService,
     ...overrides,

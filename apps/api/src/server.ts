@@ -6,6 +6,7 @@ import { buildApiApp } from './app.js';
 import { parseApiEnv, type ApiEnv } from './config/env.js';
 import { assertRedisNoEviction, type RedisConfigClient } from './config/redis.js';
 import {
+  createAdsService,
   createBullMqStatsProvider,
   createEnvPlatformCredentials,
   createLegacyChatResponder,
@@ -136,6 +137,7 @@ export async function startApiServer(
         creditLedgerService: creditLedger,
       }),
       socialPostService: new SocialPostService(),
+      adsService: createAdsService({ integrationsService }),
       messagingService: new MessagingService({
         creditLedger,
         integrationsService,
