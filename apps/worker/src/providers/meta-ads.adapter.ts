@@ -12,8 +12,9 @@ import { executeProviderRequest, requireNonEmptyExternalId, type FetchLike } fro
 const OBJECTIVE_MAP: Record<string, string> = {
   AWARENESS: 'OUTCOME_AWARENESS',
   TRAFFIC: 'OUTCOME_TRAFFIC',
+  ENGAGEMENT: 'OUTCOME_ENGAGEMENT',
   LEAD_GENERATION: 'OUTCOME_LEADS',
-  CONVERSIONS: 'OUTCOME_SALES',
+  SALES_CONVERSIONS: 'OUTCOME_SALES',
 };
 
 export interface MetaAdsAdapterOptions {
