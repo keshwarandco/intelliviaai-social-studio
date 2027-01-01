@@ -217,6 +217,8 @@ export interface PresignedUploadResponse {
   expiresAt: string;
 }
 
+export * from './ads-types';
+
 export type {
   AspectRatio,
   BillingSummary,

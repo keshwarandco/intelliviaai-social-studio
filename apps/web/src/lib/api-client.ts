@@ -1,12 +1,17 @@
 import type {
+  AdCampaignCreateInput,
   AspectRatio,
   BillingSummary,
+  BoostPostInput,
   BrandKitInput,
   CheckoutSessionInput,
+  ConversionEventCreateInput,
   IndustryPackId,
   LoginInput,
   MarketingSubjectInput,
+  MultiRatioCreativeInput,
   RegisterInput,
+  RunwayVideoRequestInput,
   SocialPostCreateInput,
   TargetCountry,
 } from '@intellivia/shared';
@@ -17,13 +22,18 @@ import {
   resolveApiBaseUrl,
 } from './api-http';
 import type {
+  AdCampaignRecord,
   AiCopyResponse,
   AiImageResponse,
+  AiVideoGenerateResponse,
+  AiVideoStatusResponse,
   AuthResponse,
   BrandKitRecord,
   CheckoutSessionRecord,
+  ConversionEventRecord,
   IntegrationRecord,
   MarketingSubjectRecord,
+  MultiRatioPackResponse,
   PresignedUploadResponse,
   SocialPostRecord,
   WorkspaceSummary,
@@ -239,6 +249,45 @@ export class IntelliviaApiClient extends ApiHttpTransport {
       method: 'POST',
       body: JSON.stringify(input),
     });
+  }
+
+  generateVideo(input: RunwayVideoRequestInput): Promise<AiVideoGenerateResponse> {
+    return this.request('/api/v1/ai/video', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  getVideoStatus(taskId: string, options?: { signal?: AbortSignal }): Promise<AiVideoStatusResponse> {
+    return this.request(`/api/v1/ai/video/${encodeURIComponent(taskId)}`, { signal: options?.signal });
+  }
+
+  generateCreativePack(input: MultiRatioCreativeInput): Promise<MultiRatioPackResponse> {
+    return this.request('/api/v1/ai/creative-pack', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  listCampaigns(options?: { signal?: AbortSignal }): Promise<{ campaigns: AdCampaignRecord[] }> {
+    return this.request('/api/v1/ads/campaigns', { signal: options?.signal });
+  }
+
+  createCampaign(input: AdCampaignCreateInput): Promise<{ campaign: AdCampaignRecord }> {
+    return this.request('/api/v1/ads/campaigns', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  boostPost(input: BoostPostInput): Promise<{ campaign: AdCampaignRecord }> {
+    return this.request('/api/v1/ads/boost', { method: 'POST', body: JSON.stringify(input) });
+  }
+
+  toggleCampaignStatus(id: string, status: 'ACTIVE' | 'PAUSED', reason?: string): Promise<{ campaign: AdCampaignRecord }> {
+    return this.request(`/api/v1/ads/campaigns/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, ...(reason ? { reason } : {}) }),
+    });
+  }
+
+  listConversions(options?: { signal?: AbortSignal }): Promise<{ conversions: ConversionEventRecord[] }> {
+    return this.request('/api/v1/conversions', { signal: options?.signal });
+  }
+
+  recordConversion(input: ConversionEventCreateInput): Promise<{ deduped: boolean; conversion: ConversionEventRecord }> {
+    return this.request('/api/v1/conversions', { method: 'POST', body: JSON.stringify(input) });
   }
 }
 

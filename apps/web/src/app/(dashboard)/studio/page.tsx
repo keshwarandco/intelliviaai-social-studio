@@ -5,6 +5,7 @@ import { apiClient, ApiClientError } from '../../../lib/api-client';
 import { useWorkspace } from '../../../lib/workspace-context';
 import type { AiCopyVariation } from '../../../lib/types';
 import { CreativePanel } from '../../../components/studio/creative-panel';
+import { VideoStudioTab } from '../../../components/studio/video-studio-tab';
 
 export default function StudioPage() {
   const { activeWorkspace, authenticated } = useWorkspace();
@@ -159,6 +160,8 @@ export default function StudioPage() {
 
         <CreativePanel key={activeWorkspace.workspaceId} onStatus={setStatus} onError={setError} />
       </div>
+
+      <VideoStudioTab key={`video-${activeWorkspace.workspaceId}`} onStatus={setStatus} onError={setError} />
     </div>
   );
 }

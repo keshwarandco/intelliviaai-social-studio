@@ -11,7 +11,12 @@ export const INTEGRATION_PROVIDER_OPTIONS = [
   'linkedin',
   'google_business',
   'youtube',
+  'tiktok',
+  'pinterest',
   'x_twitter',
+  'meta_ads',
+  'google_ads',
+  'linkedin_ads',
   'meta_whatsapp_cloud',
   'twilio_sms',
   'smsgatewayhub_dlt',
@@ -43,7 +48,27 @@ export const PROVIDER_CREDENTIAL_FIELDS: Record<string, CredentialFieldSpec[]> =
     { key: 'locationName', label: 'Location Resource Name', required: true, placeholder: 'accounts/123/locations/456' },
   ],
   youtube: [{ key: 'accessToken', label: 'YouTube OAuth Access Token', required: true, secret: true }],
+  tiktok: [{ key: 'accessToken', label: 'TikTok Access Token', required: true, secret: true }],
+  pinterest: [
+    { key: 'accessToken', label: 'Pinterest Access Token', required: true, secret: true },
+    { key: 'boardId', label: 'Default Board ID', required: false },
+  ],
   x_twitter: [{ key: 'accessToken', label: 'X OAuth 2.0 Access Token', required: true, secret: true }],
+  meta_ads: [
+    { key: 'accessToken', label: 'Meta Ads Access Token', required: true, secret: true },
+    { key: 'adAccountId', label: 'Meta Ad Account ID (act_...)', required: true, placeholder: 'act_123456' },
+    { key: 'pixelId', label: 'Meta Pixel ID (for CAPI)', required: false },
+  ],
+  google_ads: [
+    { key: 'accessToken', label: 'Google Ads OAuth Token', required: true, secret: true },
+    { key: 'developerToken', label: 'Google Ads Developer Token', required: true, secret: true },
+    { key: 'customerId', label: 'Google Ads Customer ID', required: true, placeholder: '123-456-7890' },
+    { key: 'conversionActionId', label: 'Conversion Action ID (Enhanced Conversions)', required: false },
+  ],
+  linkedin_ads: [
+    { key: 'accessToken', label: 'LinkedIn Ads Access Token', required: true, secret: true },
+    { key: 'sponsoredAccountUrn', label: 'Sponsored Account URN', required: true, placeholder: 'urn:li:sponsoredAccount:123' },
+  ],
   meta_whatsapp_cloud: [
     { key: 'accessToken', label: 'WhatsApp Cloud Access Token', required: true, secret: true },
     { key: 'phoneNumberId', label: 'Phone Number ID', required: true, placeholder: '10987654321' },
@@ -107,13 +132,21 @@ export function buildValidatedSecrets(
 }
 
 export interface ComplianceMetadataFieldSpec {
-  key: 'dltEntityId' | 'a2p10dlcApproved' | 'emailDkimVerified' | 'physicalAddress';
+  key: 'dltEntityId' | 'a2p10dlcApproved' | 'emailDkimVerified' | 'physicalAddress' | 'xApiTier';
   label: string;
   kind: 'text' | 'boolean';
   placeholder?: string;
 }
 
 export const PROVIDER_COMPLIANCE_METADATA_FIELDS: Record<string, ComplianceMetadataFieldSpec[]> = {
+  x_twitter: [
+    {
+      key: 'xApiTier',
+      label: 'X API Tier (free | basic | pro | enterprise)',
+      kind: 'text',
+      placeholder: 'basic',
+    },
+  ],
   smsgatewayhub_dlt: [
     {
       key: 'dltEntityId',

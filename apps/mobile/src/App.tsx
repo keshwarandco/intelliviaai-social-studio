@@ -23,6 +23,8 @@ export interface MobileWorkspaceContractSnapshot {
   workspaceName: string;
   role: WorkspaceRole;
   canApprovePosts: boolean;
+  canManageAds: boolean;
+  canReadAds: boolean;
   canManageIntegrations: boolean;
   canManageBilling: boolean;
   postState: PublicationState;
@@ -49,6 +51,8 @@ export function buildMobileShellSnapshot(
     workspaceName: props.workspaceName ?? 'Intellivia HQ',
     role,
     canApprovePosts: roleHasPermission(role, 'social:approve'),
+    canManageAds: roleHasPermission(role, 'ads:manage'),
+    canReadAds: roleHasPermission(role, 'ads:read'),
     canManageIntegrations: roleHasPermission(role, 'integrations:manage'),
     canManageBilling: roleHasPermission(role, 'billing:manage'),
     postState,

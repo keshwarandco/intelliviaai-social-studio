@@ -92,6 +92,7 @@ export default function CalendarPage() {
   }, [authenticated, activeWorkspace.workspaceId]);
 
   const canSubmit = roleHasPermission(activeWorkspace.role, 'social:submit');
+  const canBoost = roleHasPermission(activeWorkspace.role, 'ads:manage');
   const canSchedule =
     roleHasPermission(activeWorkspace.role, 'social:approve') ||
     roleHasPermission(activeWorkspace.role, 'social:publish');
@@ -146,6 +147,27 @@ export default function CalendarPage() {
     }
   }
 
+  async function handleBoostPost(post: SocialPostRecord) {
+    setBusyId(post.id);
+    setFeedback(null);
+    setError(null);
+    try {
+      const { campaign } = await apiClient.boostPost({
+        socialPostId: post.id,
+        platform: post.targets.some((t) => t.provider === 'linkedin') ? 'linkedin_ads' : 'meta_ads',
+        objective: 'SALES_CONVERSIONS',
+        currency: activeWorkspace.currency,
+        dailyBudgetMinor: 2500,
+        durationDays: 7,
+        targetCountries: [activeWorkspace.country],
+      });
+      setFeedback(`Boosted "${post.title ?? post.id}" into ad campaign ${campaign.id}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Boost post failed');
+    } finally {
+      setBusyId(null);
+    }
+  }
   async function handleSchedule(postId: string) {
     setBusyId(postId);
     setFeedback(null);
@@ -247,6 +269,16 @@ export default function CalendarPage() {
                   className="rounded-md bg-sky-600 px-3 py-1 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
                 >
                   Schedule
+                </button>
+              ) : null}
+              {post.state === 'PUBLISHED' && canBoost ? (
+                <button
+                  type="button"
+                  disabled={busyId === post.id}
+                  onClick={() => void handleBoostPost(post)}
+                  className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  Boost Post
                 </button>
               ) : null}
             </div>
