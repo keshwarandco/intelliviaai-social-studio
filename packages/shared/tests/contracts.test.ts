@@ -31,6 +31,26 @@ import {
   LoginSchema,
   computeLegacyLeadScore,
   substituteTemplateVariables,
+  INBOX_CHANNELS,
+  InboxReplySchema,
+  InboxNoteSchema,
+  InboundEmailWebhookSchema,
+  JOURNEY_TRIGGERS,
+  JOURNEY_NODE_TYPES,
+  JourneyCreateSchema,
+  hasJourneyCycle,
+  FUNNEL_BLOCK_TYPES,
+  FunnelCreateSchema,
+  ShortLinkCreateSchema,
+  CustomDomainCreateSchema,
+  WebPushSubscribeSchema,
+  WebPushBroadcastSchema,
+  SEO_PUBLISH_TARGETS,
+  SeoArticleCreateSchema,
+  GbpReviewReplySchema,
+  ATTRIBUTION_MODELS,
+  AttributionQuerySchema,
+  splitLinearAttributionMinor,
 } from '../src/index.js';
 
 describe('@intellivia/shared contracts', () => {
@@ -486,5 +506,240 @@ describe('@intellivia/shared contracts', () => {
       subhead: 'Harley Street Clinic',
     });
     expect(creativePack.ratios).toEqual(['1:1', '4:5', '9:16', '16:9']);
+  });
+
+  it('enforces Phase 3 RBAC permissions for journeys, funnels, seo, and inbox across roles', () => {
+    const phase3Manage = ['journeys:manage', 'funnels:manage', 'seo:manage'] as const;
+    const phase3Read = ['journeys:read', 'funnels:read', 'seo:read'] as const;
+
+    for (const role of ['ORG_OWNER', 'WORKSPACE_ADMIN', 'MARKETING_MANAGER'] as const) {
+      for (const perm of [...phase3Manage, ...phase3Read]) {
+        expect(roleHasPermission(role, perm)).toBe(true);
+      }
+    }
+
+    for (const role of ['CREATOR', 'APPROVER', 'ANALYST_READONLY'] as const) {
+      for (const perm of phase3Read) {
+        expect(roleHasPermission(role, perm)).toBe(true);
+      }
+      for (const perm of phase3Manage) {
+        expect(roleHasPermission(role, perm)).toBe(false);
+      }
+    }
+
+    expect(roleHasPermission('INBOX_AGENT', 'inbox:read')).toBe(true);
+    expect(roleHasPermission('INBOX_AGENT', 'inbox:reply')).toBe(true);
+    for (const perm of [...phase3Manage, ...phase3Read]) {
+      expect(roleHasPermission('INBOX_AGENT', perm)).toBe(false);
+    }
+  });
+
+  it('validates Phase 3 Inbox schemas, internal-only notes, and inbound MX email webhook', () => {
+    expect(INBOX_CHANNELS).toEqual([
+      'whatsapp',
+      'ig_dm',
+      'fb_dm',
+      'social_comment',
+      'gbp_review',
+      'email',
+      'chatbot',
+    ]);
+
+    const reply = InboxReplySchema.parse({
+      body: 'Thanks for reaching out — here is your booking link.',
+      channel: 'whatsapp',
+      isAiGenerated: true,
+    });
+    expect(reply.isAiGenerated).toBe(true);
+
+    const note = InboxNoteSchema.parse({ body: 'VIP lead, escalate to clinic director' });
+    expect(note.isInternal).toBe(true);
+    expect(() => InboxNoteSchema.parse({ body: 'Oops', isInternal: false })).toThrow();
+
+    const inbound = InboundEmailWebhookSchema.parse({
+      to: 'reply+tok_abc123@inbound.intelliviaai.com',
+      from: 'client@example.co.uk',
+      subject: 'Re: Consultation',
+      textBody: 'Tuesday 3pm works!',
+      workspaceId: 'attacker-ws',
+    });
+    expect(inbound.to).toBe('reply+tok_abc123@inbound.intelliviaai.com');
+    expect((inbound as Record<string, unknown>).workspaceId).toBeUndefined();
+    expect(() =>
+      InboundEmailWebhookSchema.parse({
+        to: 'reply+tok@inbound.intelliviaai.com',
+        from: 'client@example.co.uk',
+      })
+    ).toThrow();
+  });
+
+  it('detects DAG cycles, self-loops, and dangling edges in JourneyCreateSchema & hasJourneyCycle', () => {
+    expect(JOURNEY_TRIGGERS).toContain('form.submitted');
+    expect(JOURNEY_NODE_TYPES).toContain('if_else');
+    expect(JOURNEY_NODE_TYPES).toContain('exit_goal');
+
+    const validNodes = [
+      { id: 'n1', type: 'trigger' as const },
+      { id: 'n2', type: 'delay' as const },
+      { id: 'n3', type: 'if_else' as const },
+      { id: 'n4', type: 'send_message' as const },
+      { id: 'n5', type: 'exit_goal' as const },
+    ];
+    const validEdges = [
+      { source: 'n1', target: 'n2' },
+      { source: 'n2', target: 'n3' },
+      { source: 'n3', target: 'n4', conditionBranch: 'true' },
+      { source: 'n3', target: 'n5', conditionBranch: 'false' },
+    ];
+
+    expect(hasJourneyCycle(validNodes, validEdges)).toBe(false);
+    expect(
+      JourneyCreateSchema.parse({
+        name: 'Lead Nurture Flow',
+        trigger: 'form.submitted',
+        nodes: validNodes,
+        edges: validEdges,
+      }).nodes
+    ).toHaveLength(5);
+
+    expect(hasJourneyCycle(validNodes, [...validEdges, { source: 'n4', target: 'n2' }])).toBe(true);
+    expect(hasJourneyCycle(validNodes, [{ source: 'n2', target: 'n2' }])).toBe(true);
+
+    expect(() =>
+      JourneyCreateSchema.parse({
+        name: 'Cyclic Flow',
+        trigger: 'contact.created',
+        nodes: validNodes,
+        edges: [...validEdges, { source: 'n4', target: 'n2' }],
+      })
+    ).toThrow(/cycle/i);
+
+    expect(() =>
+      JourneyCreateSchema.parse({
+        name: 'Self Loop Flow',
+        trigger: 'contact.created',
+        nodes: [{ id: 'n1', type: 'trigger' }],
+        edges: [{ source: 'n1', target: 'n1' }],
+      })
+    ).toThrow(/cycle/i);
+
+    expect(() =>
+      JourneyCreateSchema.parse({
+        name: 'Dangling Edge Flow',
+        trigger: 'contact.created',
+        nodes: [{ id: 'n1', type: 'trigger' }],
+        edges: [{ source: 'n1', target: 'missing_node' }],
+      })
+    ).toThrow();
+  });
+
+  it('validates Funnels, ShortLinks, WebPush, and enforces SSRF guard on CustomDomainCreateSchema', () => {
+    expect(FUNNEL_BLOCK_TYPES).toContain('booking_calendar');
+    const funnel = FunnelCreateSchema.parse({
+      name: 'Harley Street Skin Audit',
+      slug: 'harley-skin-audit',
+      blocks: [{ id: 'b1', type: 'hero', props: { headline: 'Book Your Scan' } }],
+    });
+    expect(funnel.turnstileEnabled).toBe(true);
+    expect(funnel.gdprConsentRequired).toBe(true);
+
+    const link = ShortLinkCreateSchema.parse({
+      destinationUrl: 'https://go.intelliviaai.com/harley-skin-audit',
+      utmSource: 'instagram',
+    });
+    expect(link.destinationUrl).toBe('https://go.intelliviaai.com/harley-skin-audit');
+    expect(() => ShortLinkCreateSchema.parse({ destinationUrl: 'javascript:alert(1)' })).toThrow();
+
+    expect(
+      CustomDomainCreateSchema.parse({ hostname: '  Promo.ClientBrand.com  ', purpose: 'funnel' }).hostname
+    ).toBe('promo.clientbrand.com');
+    expect(
+      CustomDomainCreateSchema.parse({ hostname: 'portal.agency.co.uk', purpose: 'portal' }).hostname
+    ).toBe('portal.agency.co.uk');
+
+    const badHosts = [
+      '127.0.0.1',
+      '169.254.169.254',
+      '10.0.0.1',
+      '::1',
+      '[::1]',
+      'localhost',
+      'api.localhost',
+      'redis.local',
+      'metadata.google.internal',
+      'app.internal',
+      'promo.client.com:8080',
+      'promo.client.com/admin',
+      'promo.client.com?next=evil',
+      'promo.client.com#frag',
+      'promo.client.com\r\nX-Injected: true',
+      'intelliviaai.com',
+      'go.intelliviaai.com',
+      'evil.app.intelliviaai.com',
+      'singlelabel',
+      'https://promo.client.com',
+    ];
+    for (const hostname of badHosts) {
+      expect(() => CustomDomainCreateSchema.parse({ hostname })).toThrow();
+    }
+
+    const pushSub = WebPushSubscribeSchema.parse({
+      endpoint: 'https://fcm.googleapis.com/fcm/send/sub-123',
+      keys: {
+        p256dh: 'BOr9sW0examplePublicKeyValueForWebPush123456',
+        auth: 'authSecret1234',
+      },
+      consentGranted: true,
+    });
+    expect(pushSub.consentGranted).toBe(true);
+    expect(() =>
+      WebPushSubscribeSchema.parse({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/sub-123',
+        keys: { p256dh: 'BOr9sW0examplePublicKeyValueForWebPush123456', auth: 'authSecret1234' },
+        consentGranted: false,
+      })
+    ).toThrow();
+
+    expect(
+      WebPushBroadcastSchema.parse({
+        title: 'Flash Offer',
+        body: '20% off today only',
+        clickUrl: 'https://go.intelliviaai.com/offer',
+      }).title
+    ).toBe('Flash Offer');
+  });
+
+  it('validates SEO CMS, GBP Review approval, Attribution models, and minor-unit remainder splits', () => {
+    expect(SEO_PUBLISH_TARGETS).toEqual([
+      'intellivia_blog',
+      'wordpress',
+      'webflow',
+      'shopify_blog',
+      'webhook',
+    ]);
+
+    const article = SeoArticleCreateSchema.parse({
+      title: 'Aesthetic Clinic SEO Playbook',
+      slug: 'aesthetic-clinic-seo-playbook',
+      targetKeyword: 'aesthetic clinic marketing uk',
+      contentMarkdown: '# Aesthetic Clinic SEO\n\nStructured guide...',
+      isAiGenerated: true,
+    });
+    expect(article.publishTargets).toEqual(['intellivia_blog']);
+
+    expect(GbpReviewReplySchema.parse({ replyText: 'Thank you for visiting!' }).approved).toBe(true);
+    expect(() =>
+      GbpReviewReplySchema.parse({ replyText: 'Unapproved auto-post', approved: false })
+    ).toThrow();
+
+    expect(ATTRIBUTION_MODELS).toEqual(['first_touch', 'last_touch', 'linear']);
+    expect(AttributionQuerySchema.parse({}).model).toBe('linear');
+
+    expect(splitLinearAttributionMinor(100, 3)).toEqual([34, 33, 33]);
+    expect(splitLinearAttributionMinor(10, 4)).toEqual([3, 3, 2, 2]);
+    expect(splitLinearAttributionMinor(0, 3)).toEqual([0, 0, 0]);
+    expect(splitLinearAttributionMinor(500, 0)).toEqual([]);
+    expect(() => splitLinearAttributionMinor(-1, 2)).toThrow();
+    expect(() => splitLinearAttributionMinor(10.5, 2)).toThrow();
   });
 });

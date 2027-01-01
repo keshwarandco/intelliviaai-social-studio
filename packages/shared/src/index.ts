@@ -9,5 +9,6 @@ export * from './schemas/legacy-api.js';
 export * from './schemas/social.js';
 export * from './schemas/ads.js';
 export * from './schemas/billing.js';
+export * from './schemas/phase3.js';
 export * from './utils/lead-score.js';
 export * from './utils/variables.js';

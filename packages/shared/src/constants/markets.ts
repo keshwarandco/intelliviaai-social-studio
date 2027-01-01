@@ -47,6 +47,12 @@ export const PERMISSIONS = [
   'messaging:read',
   'inbox:reply',
   'inbox:read',
+  'journeys:manage',
+  'journeys:read',
+  'funnels:manage',
+  'funnels:read',
+  'seo:manage',
+  'seo:read',
   'compliance:manage',
   'compliance:read',
   'analytics:read',
@@ -56,6 +62,8 @@ export type Permission = (typeof PERMISSIONS)[number];
 export const PermissionSchema = z.enum(PERMISSIONS);
 
 const ALL_PERMISSIONS_SET = new Set<Permission>(PERMISSIONS);
+const PHASE3_READ_PERMISSIONS = ['journeys:read', 'funnels:read', 'seo:read'] as const;
+const PHASE3_MANAGE_PERMISSIONS = ['journeys:manage', 'funnels:manage', 'seo:manage'] as const;
 
 export const ROLE_PERMISSIONS: Record<WorkspaceRole, ReadonlySet<Permission>> = {
   ORG_OWNER: ALL_PERMISSIONS_SET,
@@ -81,6 +89,8 @@ export const ROLE_PERMISSIONS: Record<WorkspaceRole, ReadonlySet<Permission>> = 
     'messaging:read',
     'inbox:reply',
     'inbox:read',
+    ...PHASE3_READ_PERMISSIONS,
+    ...PHASE3_MANAGE_PERMISSIONS,
     'compliance:manage',
     'compliance:read',
     'analytics:read',
@@ -106,6 +116,8 @@ export const ROLE_PERMISSIONS: Record<WorkspaceRole, ReadonlySet<Permission>> = 
     'messaging:read',
     'inbox:reply',
     'inbox:read',
+    ...PHASE3_READ_PERMISSIONS,
+    ...PHASE3_MANAGE_PERMISSIONS,
     'compliance:read',
     'analytics:read',
     'legacy:manage',
@@ -119,6 +131,7 @@ export const ROLE_PERMISSIONS: Record<WorkspaceRole, ReadonlySet<Permission>> = 
     'social:submit',
     'social:read',
     'ads:read',
+    ...PHASE3_READ_PERMISSIONS,
     'analytics:read',
   ]),
   APPROVER: new Set<Permission>([
@@ -129,6 +142,7 @@ export const ROLE_PERMISSIONS: Record<WorkspaceRole, ReadonlySet<Permission>> = 
     'social:publish',
     'social:read',
     'ads:read',
+    ...PHASE3_READ_PERMISSIONS,
     'analytics:read',
   ]),
   INBOX_AGENT: new Set<Permission>([
@@ -150,6 +164,7 @@ export const ROLE_PERMISSIONS: Record<WorkspaceRole, ReadonlySet<Permission>> = 
     'ads:read',
     'messaging:read',
     'inbox:read',
+    ...PHASE3_READ_PERMISSIONS,
     'compliance:read',
     'analytics:read',
   ]),
