@@ -1,0 +1,65 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  api:
+    image: node:20-alpine
+    working_dir: /app
+    command: ["node", "--max-old-space-size=128", "apps/api/dist/server.js"]
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "3001"
+      REDIS_URL: redis://redis:6379
+      REDIS_DB: "2"
+      REDIS_KEY_PREFIX: "intellivia:"
+    ports:
+      - "3001:3001"
+    volumes:
+      - .:/app:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    restart: unless-stopped
+
+  worker:
+    image: node:20-alpine
+    working_dir: /app
+    command: ["node", "--max-old-space-size=128", "apps/worker/dist/index.js"]
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      REDIS_URL: redis://redis:6379
+      REDIS_DB: "2"
+      REDIS_KEY_PREFIX: "intellivia:"
+      WORKER_CONCURRENCY: "2"
+    volumes:
+      - .:/app:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    restart: unless-stopped
+
+volumes:
+  redis-data:
