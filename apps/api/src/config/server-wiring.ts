@@ -7,6 +7,11 @@ import { MongoAdsStore } from '../modules/ads/ads.store.js';
 import { ConversionsService } from '../modules/conversions/conversions.service.js';
 import { MongoConversionEventStore } from '../modules/conversions/conversions.store.js';
 import { MongoSocialPostStore } from '../modules/social/social-post.store.js';
+import { InboxError, InboxService, MongoInboxStore } from '../modules/inbox/inbox.service.js';
+import type { MessagingService } from '../modules/messaging/messaging.service.js';
+import type { UnifiedAIService } from '../modules/ai-studio/unified-ai.service.js';
+import type { BrandKitService } from '../modules/catalog/brand-kit.service.js';
+import type { SubjectService } from '../modules/catalog/subject.service.js';
 import type {
   IntegrationsService,
   PlatformCredentialsProvider,
@@ -290,5 +295,67 @@ export function createConversionsService(options: {
   return new ConversionsService({
     store: new MongoConversionEventStore(),
     integrationsService: options.integrationsService,
+  });
+}
+
+/**
+ * Instantiates InboxService backed by MongoInboxStore, signed webhook verification,
+ * and fail-closed outbound Meta/GBP dispatchers (no simulated_success).
+ */
+export function createInboxService(options: {
+  rawEnv: Record<string, string | undefined>;
+  integrationsService: Pick<IntegrationsService, 'resolveProviderCredentials'>;
+  messagingService: Pick<MessagingService, 'sendDirectMessage'>;
+  unifiedAIService: Pick<UnifiedAIService, 'generatePostVariations'>;
+  brandKitService: Pick<BrandKitService, 'getBrandKit'>;
+  subjectService: Pick<SubjectService, 'getSubject'>;
+  fetchImpl?: typeof fetch;
+}): InboxService {
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  return new InboxService({
+    store: new MongoInboxStore(),
+    messagingService: options.messagingService,
+    unifiedAIService: options.unifiedAIService,
+    brandKitService: options.brandKitService,
+    subjectService: options.subjectService,
+    resendWebhookSecret: options.rawEnv.RESEND_INBOUND_WEBHOOK_SECRET,
+    metaWebhookSecret: options.rawEnv.META_WEBHOOK_APP_SECRET,
+    dispatchSocialReply: async ({ workspaceId, channel, externalThreadKey, body }) => {
+      const provider = channel === 'gbp_review' ? 'google_business' : 'meta';
+      const creds = await options.integrationsService
+        .resolveProviderCredentials(workspaceId, provider)
+        .catch(() => null);
+      const token = creds?.secrets.accessToken?.trim();
+      if (!token) {
+        throw new InboxError(503, `No active ${provider} credentials configured for ${channel}`, 'PROVIDER_UNCONFIGURED');
+      }
+      let endpoint = 'https://graph.facebook.com/v21.0/me/messages';
+      if (channel === 'gbp_review') {
+        const segments = externalThreadKey.split('/').filter(Boolean);
+        if (segments.length === 0 || segments.some((seg) => seg === '.' || seg === '..')) {
+          throw new InboxError(400, 'Invalid GBP review resource path', 'INVALID_THREAD_KEY');
+        }
+        endpoint = `https://mybusiness.googleapis.com/v4/${segments.map(encodeURIComponent).join('/')}/reply`;
+      }
+      const payload =
+        channel === 'gbp_review'
+          ? { comment: body }
+          : { recipient: { id: externalThreadKey }, message: { text: body } };
+      const res = await fetchImpl(endpoint, {
+        method: channel === 'gbp_review' ? 'PUT' : 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(CHAT_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        throw new InboxError(502, `Upstream ${channel} reply failed (${res.status})`, 'UPSTREAM_REPLY_FAILED');
+      }
+      const json = (await res.json().catch(() => ({}))) as { message_id?: string; name?: string };
+      return { externalMessageId: json.message_id ?? json.name ?? `${channel}:${Date.now()}` };
+    },
   });
 }

@@ -10,6 +10,7 @@ import {
   createBullMqStatsProvider,
   createConversionsService,
   createEnvPlatformCredentials,
+  createInboxService,
   createLegacyChatResponder,
   createLiveIntegrationProbe,
   createVideoStudioService,
@@ -85,6 +86,24 @@ export async function startApiServer(
     });
     const creditLedger = new CreditLedgerService();
     const conversionsService = createConversionsService({ integrationsService });
+    const brandKitService = new BrandKitService();
+    const subjectService = new SubjectService();
+    const unifiedAIService = new UnifiedAIService({
+      integrationsService,
+      creditLedgerService: creditLedger,
+    });
+    const messagingService = new MessagingService({
+      creditLedger,
+      integrationsService,
+    });
+    const inboxService = createInboxService({
+      rawEnv,
+      integrationsService,
+      messagingService,
+      unifiedAIService,
+      brandKitService,
+      subjectService,
+    });
 
     const app = await buildApiApp({
       jwtSecret: env.JWT_SECRET,
@@ -117,13 +136,10 @@ export async function startApiServer(
         webBaseUrl: env.WEB_BASE_URL,
         conversionsService,
       }),
-      brandKitService: new BrandKitService(),
-      subjectService: new SubjectService(),
+      brandKitService,
+      subjectService,
       dsarService: new DsarService(),
-      unifiedAIService: new UnifiedAIService({
-        integrationsService,
-        creditLedgerService: creditLedger,
-      }),
+      unifiedAIService,
       creativeStudioService: new CreativeStudioService({
         integrationsService,
         creditLedgerService: creditLedger,
@@ -142,10 +158,8 @@ export async function startApiServer(
       socialPostService: new SocialPostService(),
       adsService: createAdsService({ integrationsService }),
       conversionsService,
-      messagingService: new MessagingService({
-        creditLedger,
-        integrationsService,
-      }),
+      messagingService,
+      inboxService,
       legacyService: new LegacyService({
         jwtSecret: env.JWT_SECRET,
         chatResponder: createLegacyChatResponder({ rawEnv, integrationsService }),
