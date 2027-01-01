@@ -45,6 +45,19 @@ describe('bootWorkerRuntime standalone Mongo/OutboxPoller lifecycle', () => {
         saveOutcome: vi.fn(),
         resolveTargetCredentials: vi.fn(),
       },
+      adsRepo: {
+        loadCampaign: vi.fn(),
+        resolveAdCredentials: vi.fn(),
+        saveOutcome: vi.fn(),
+        listActiveCampaigns: vi.fn().mockResolvedValue([]),
+        upsertDailyMetrics: vi.fn(),
+        evaluateAutoPause: vi.fn(),
+      },
+      conversionsRepo: {
+        loadConversion: vi.fn(),
+        resolveTargetCredentials: vi.fn(),
+        saveDeliveryOutcome: vi.fn(),
+      },
       resolveMessagingCredentials: vi.fn().mockResolvedValue(null),
       messagingPreflight: vi.fn().mockResolvedValue({ allowed: true }),
       creditLedger: { refundReservation: vi.fn(), settleReservation: vi.fn() },
@@ -76,9 +89,15 @@ describe('bootWorkerRuntime standalone Mongo/OutboxPoller lifecycle', () => {
     expect(mockState.createMongoDeps).toHaveBeenCalledTimes(1);
     expect(runtime.poller).toBeDefined();
 
+    expect(mockState.queueAdd).toHaveBeenCalledWith(
+      'hourly-ads-metrics-sync',
+      {},
+      expect.objectContaining({ repeat: { pattern: '0 * * * *' } })
+    );
+
     await runtime.shutdown();
-    expect(mockState.workerClose).toHaveBeenCalledTimes(2);
-    expect(mockState.queueClose).toHaveBeenCalledTimes(2);
+    expect(mockState.workerClose).toHaveBeenCalledTimes(5);
+    expect(mockState.queueClose).toHaveBeenCalledTimes(5);
     expect(mockState.pollerDisconnect).toHaveBeenCalledTimes(1);
   });
 

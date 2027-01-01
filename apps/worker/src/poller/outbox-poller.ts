@@ -39,11 +39,15 @@ export interface BullQueueLike {
   ): Promise<unknown>;
 }
 
-export type WorkerQueueName = 'social-publish' | 'omnichannel-dispatch';
+export type WorkerQueueName =
+  | 'social-publish'
+  | 'omnichannel-dispatch'
+  | 'ads-dispatch'
+  | 'capi-dispatch';
 
 export interface OutboxPollerOptions {
   store: OutboxStore;
-  queues: Record<WorkerQueueName, BullQueueLike>;
+  queues: Partial<Record<WorkerQueueName, BullQueueLike>>;
   batchSize?: number;
   maxAttempts?: number;
   baseBackoffMs?: number;
@@ -61,6 +65,9 @@ export interface PollCycleSummary {
 const EVENT_QUEUE_MAP: Record<string, WorkerQueueName> = {
   'social.post.scheduled': 'social-publish',
   'messaging.dispatch.requested': 'omnichannel-dispatch',
+  'ads.campaign.launch': 'ads-dispatch',
+  'ads.campaign.status_update': 'ads-dispatch',
+  'conversion.dispatch.requested': 'capi-dispatch',
 };
 
 /**
@@ -72,7 +79,7 @@ export function sanitizeBullJobId(rawKey: string): string {
 
 export class OutboxPoller {
   private readonly store: OutboxStore;
-  private readonly queues: Record<WorkerQueueName, BullQueueLike>;
+  private readonly queues: Partial<Record<WorkerQueueName, BullQueueLike>>;
   private readonly batchSize: number;
   private readonly maxAttempts: number;
   private readonly baseBackoffMs: number;
@@ -123,7 +130,8 @@ export class OutboxPoller {
 
     for (const event of events) {
       const queueName = EVENT_QUEUE_MAP[event.eventType];
-      if (!queueName) {
+      const targetQueue = queueName ? this.queues[queueName] : undefined;
+      if (!queueName || !targetQueue) {
         await this.store.markRetryOrFailed(event.id, event.workspaceId, {
           attempts: event.attempts + 1,
           status: 'failed',
@@ -134,7 +142,7 @@ export class OutboxPoller {
       }
 
       try {
-        await this.queues[queueName].add(
+        await targetQueue.add(
           event.eventType,
           {
             ...event.payload,

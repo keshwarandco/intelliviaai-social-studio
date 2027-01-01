@@ -11,6 +11,11 @@ import { checkRecipientCompliance, type ComplianceDecision } from './modules/com
 import { IntegrationError, IntegrationsService } from './modules/integrations/integrations.service.js';
 import { MongoMessagingStore } from './modules/messaging/messaging.store.js';
 import { isValidObjectIdValue, runWithSystemTenantBypass } from './plugins/tenant-plugin.js';
+import {
+  createAdsWorkerRuntimeDeps,
+  type WorkerAdsRepo,
+  type WorkerConversionsRepo,
+} from './worker-ads-runtime.js';
 
 export interface WorkerOutboxRecord {
   id: string;
@@ -97,6 +102,8 @@ export interface CreateMongoWorkerRuntimeDepsOptions {
 export interface MongoWorkerRuntimeDeps {
   outboxStore: WorkerOutboxStore;
   socialRepo: WorkerSocialPublishRepo;
+  adsRepo: WorkerAdsRepo;
+  conversionsRepo: WorkerConversionsRepo;
   resolveMessagingCredentials: (workspaceId: string, provider: string) => Promise<Record<string, string> | null>;
   messagingPreflight: (job: WorkerDirectMessageJob) => Promise<ComplianceDecision>;
   creditLedger: CreditLedgerService;
@@ -341,9 +348,13 @@ export async function createMongoWorkerRuntimeDeps(
     );
   };
 
+  const { adsRepo, conversionsRepo } = createAdsWorkerRuntimeDeps({ integrationsService });
+
   return {
     outboxStore: createMongoOutboxStore(),
     socialRepo,
+    adsRepo,
+    conversionsRepo,
     resolveMessagingCredentials,
     messagingPreflight,
     creditLedger,

@@ -1,8 +1,14 @@
 import { pathToFileURL } from 'node:url';
 import { Queue, type ConnectionOptions, type Worker } from 'bullmq';
 import { Redis } from 'ioredis';
-import { z } from 'zod';
 import { createMongoWorkerRuntimeDeps } from '@intellivia/api/worker-runtime';
+import {
+  assertRedisNoEviction,
+  parseWorkerEnv,
+  type ParseWorkerEnvOptions,
+  type RedisConfigClient,
+  type WorkerEnv,
+} from './env.js';
 import { OutboxPoller, type OutboxStore } from './poller/outbox-poller.js';
 import {
   createOmnichannelDispatchWorker,
@@ -19,6 +25,21 @@ import {
   type SocialAdapterRegistry,
   type SocialPublishRepo,
 } from './queues/social-publish.worker.js';
+import {
+  ADS_DISPATCH_QUEUE,
+  createAdsDispatchWorker,
+  type AdsDispatchDeps,
+} from './queues/ads-dispatch.worker.js';
+import {
+  ADS_SYNC_QUEUE,
+  createAdsSyncWorker,
+  type AdsSyncDeps,
+} from './queues/ads-sync.worker.js';
+import {
+  CAPI_DISPATCH_QUEUE,
+  createCapiDispatchWorker,
+  type CapiDispatchDeps,
+} from './queues/capi-dispatch.worker.js';
 import type { FetchLike } from './providers/http-client.js';
 import {
   createDefaultMessagingAdapters,
@@ -28,138 +49,19 @@ import {
 } from './providers/registry.js';
 
 export {
+  assertRedisNoEviction,
   createDefaultMessagingAdapters,
   createDefaultSocialAdapters,
   createDefaultWorkerDeps,
+  parseWorkerEnv,
   type MessagingCredentialResolver,
+  type ParseWorkerEnvOptions,
+  type RedisConfigClient,
+  type WorkerEnv,
 };
 
 export const WORKER_PACKAGE_NAME = '@intellivia/worker';
 export const BULLMQ_PREFIX = 'intellivia';
-
-const workerEnvSchema = z
-  .object({
-    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-    DEPLOYMENT_MODE: z.enum(['shared', 'dedicated']).default('shared'),
-    REDIS_URL: z
-      .string()
-      .trim()
-      .min(1)
-      .refine((v) => /^rediss?:\/\//.test(v), 'REDIS_URL must start with redis:// or rediss://')
-      .default('redis://127.0.0.1:6379'),
-    REDIS_DB: z.preprocess(
-      (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
-      z.coerce.number().int().min(0).max(15).default(2)
-    ),
-    REDIS_KEY_PREFIX: z.string().trim().min(1).default('intellivia:'),
-    WORKER_CONCURRENCY: z.preprocess(
-      (value) => (typeof value === 'string' && value.trim() === '' ? NaN : value),
-      z.coerce.number().int().min(1).max(64).default(2)
-    ),
-    OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(200).max(60000).default(2000),
-    MONGODB_URI: z
-      .string()
-      .trim()
-      .min(1)
-      .refine((v) => /^mongodb(\+srv)?:\/\//.test(v), 'MONGODB_URI must start with mongodb:// or mongodb+srv://')
-      .optional(),
-    VAULT_MASTER_KEY: z
-      .string()
-      .trim()
-      .regex(/^[0-9a-fA-F]{64}$/, 'VAULT_MASTER_KEY must be a 64-character hex string (32 bytes)')
-      .optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (data.DEPLOYMENT_MODE === 'shared' && data.WORKER_CONCURRENCY > 2) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['WORKER_CONCURRENCY'],
-        message: 'WORKER_CONCURRENCY cannot exceed 2 in shared Lightsail mode',
-      });
-    }
-    if (data.DEPLOYMENT_MODE === 'shared' && data.REDIS_DB !== 2) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['REDIS_DB'],
-        message: 'REDIS_DB must be 2 in shared Lightsail mode',
-      });
-    }
-  });
-
-export type WorkerEnv = z.infer<typeof workerEnvSchema>;
-
-export interface ParseWorkerEnvOptions {
-  requireMongo?: boolean;
-}
-
-/**
- * Parses worker environment variables and enforces Lightsail shared-host concurrency,
- * Redis DB isolation, and standalone Mongo/Vault runtime requirements.
- */
-export function parseWorkerEnv(
-  rawEnv: Record<string, string | undefined>,
-  options: ParseWorkerEnvOptions = {}
-): WorkerEnv {
-  const result = workerEnvSchema.safeParse(rawEnv);
-  if (!result.success) {
-    const details = result.error.issues
-      .map((issue) => `${issue.path.join('.') || 'env'}: ${issue.message}`)
-      .join('; ');
-    throw new Error(`Invalid worker environment configuration: ${details}`);
-  }
-  const env = result.data;
-  const mongoRequired = options.requireMongo ?? env.NODE_ENV === 'production';
-  if (mongoRequired) {
-    const missing: string[] = [];
-    if (!env.MONGODB_URI) missing.push('MONGODB_URI is required');
-    if (!env.VAULT_MASTER_KEY) missing.push('VAULT_MASTER_KEY is required');
-    if (!rawEnv.REDIS_KEY_PREFIX?.trim() && env.NODE_ENV === 'production') {
-      missing.push('REDIS_KEY_PREFIX is required in production');
-    }
-    if (missing.length > 0) {
-      throw new Error(`Invalid worker environment configuration: ${missing.join('; ')}`);
-    }
-  }
-  return env;
-}
-
-export interface RedisConfigClient {
-  config(subcommand: 'GET', parameter: string): Promise<unknown>;
-}
-
-function extractMaxMemoryPolicy(response: unknown): string | undefined {
-  if (Array.isArray(response)) {
-    for (let i = 0; i + 1 < response.length; i += 2) {
-      if (response[i] === 'maxmemory-policy' && typeof response[i + 1] === 'string') {
-        return response[i + 1];
-      }
-    }
-    return undefined;
-  }
-  if (response && typeof response === 'object' && 'maxmemory-policy' in response) {
-    const value = (response as Record<string, unknown>)['maxmemory-policy'];
-    return typeof value === 'string' ? value : undefined;
-  }
-  return undefined;
-}
-
-/**
- * Fails closed unless Redis is configured with maxmemory-policy=noeviction so BullMQ
- * keys and job state are never silently evicted under memory pressure.
- */
-export async function assertRedisNoEviction(client: RedisConfigClient): Promise<void> {
-  const response = await client.config('GET', 'maxmemory-policy');
-  const policy = extractMaxMemoryPolicy(response);
-
-  if (!policy) {
-    throw new Error('Unable to verify Redis maxmemory-policy; expected "noeviction"');
-  }
-  if (policy.toLowerCase() !== 'noeviction') {
-    throw new Error(
-      `Unsafe Redis maxmemory-policy "${policy}": must be "noeviction" to prevent queue eviction`
-    );
-  }
-}
 
 export interface WorkerRuntimeOptions {
   rawEnv?: Record<string, string | undefined>;
@@ -175,14 +77,22 @@ export interface WorkerRuntimeOptions {
   messagingPreflight?: PreflightFn;
   creditLedger?: CreditLedgerLike;
   saveDeliveryReceipt?: (receipt: DeliveryReceiptRecord) => Promise<void>;
+  adsRepo?: Omit<AdsDispatchDeps, 'meta' | 'google' | 'linkedin'> & Omit<AdsSyncDeps, 'meta' | 'google' | 'linkedin'>;
+  conversionsRepo?: Omit<CapiDispatchDeps, 'metaCapi' | 'googleEnhanced'>;
 }
 
 export interface WorkerRuntimeHandle {
   env: WorkerEnv;
   socialQueue: Queue;
   messagingQueue: Queue;
+  adsDispatchQueue: Queue;
+  adsSyncQueue: Queue;
+  capiDispatchQueue: Queue;
   socialWorker: Worker;
   messagingWorker: Worker;
+  adsDispatchWorker: Worker;
+  adsSyncWorker: Worker;
+  capiDispatchWorker: Worker;
   poller?: OutboxPoller;
   shutdown: () => Promise<void>;
 }
@@ -237,6 +147,9 @@ export async function bootWorkerRuntime(
     const connection = redis as unknown as ConnectionOptions;
     const socialQueue = new Queue(SOCIAL_PUBLISH_QUEUE, { connection, prefix: bullPrefix });
     const messagingQueue = new Queue(OMNICHANNEL_DISPATCH_QUEUE, { connection, prefix: bullPrefix });
+    const adsDispatchQueue = new Queue(ADS_DISPATCH_QUEUE, { connection, prefix: bullPrefix });
+    const adsSyncQueue = new Queue(ADS_SYNC_QUEUE, { connection, prefix: bullPrefix });
+    const capiDispatchQueue = new Queue(CAPI_DISPATCH_QUEUE, { connection, prefix: bullPrefix });
 
     const leaseManager = createRedisLeaseManager(redis);
     const socialRepo: SocialPublishRepo = {
@@ -272,6 +185,56 @@ export async function bootWorkerRuntime(
       deps: defaultMessagingDeps,
     });
 
+    const adsRepo = options.adsRepo ?? mongoDeps?.adsRepo;
+    const conversionsRepo = options.conversionsRepo ?? mongoDeps?.conversionsRepo;
+    const failMissingRepo = async (): Promise<never> => {
+      throw new Error('Phase 2 Mongo ads/conversions runtime repository is not configured');
+    };
+    const adsDispatchWorker = createAdsDispatchWorker({
+      connection,
+      concurrency: env.WORKER_CONCURRENCY,
+      prefix: bullPrefix,
+      deps: adsRepo ?? {
+        loadCampaign: failMissingRepo,
+        resolveAdCredentials: failMissingRepo,
+        saveOutcome: failMissingRepo,
+      },
+    });
+    const adsSyncWorker = createAdsSyncWorker({
+      connection,
+      concurrency: 1,
+      prefix: bullPrefix,
+      deps: adsRepo ?? {
+        listActiveCampaigns: async () => [],
+        resolveAdCredentials: failMissingRepo,
+        upsertDailyMetrics: failMissingRepo,
+        evaluateAutoPause: async () => ({ paused: false }),
+      },
+    });
+    const capiDispatchWorker = createCapiDispatchWorker({
+      connection,
+      concurrency: env.WORKER_CONCURRENCY,
+      prefix: bullPrefix,
+      deps: conversionsRepo ?? {
+        loadConversion: failMissingRepo,
+        resolveTargetCredentials: failMissingRepo,
+        saveDeliveryOutcome: failMissingRepo,
+      },
+    });
+
+    if (adsRepo && rawEnv.ENABLE_HOURLY_ADS_SYNC !== 'false') {
+      await adsSyncQueue.add(
+        'hourly-ads-metrics-sync',
+        {},
+        {
+          jobId: 'hourly_ads_metrics_sync',
+          repeat: { pattern: '0 * * * *' },
+          removeOnComplete: 24,
+          removeOnFail: 48,
+        }
+      );
+    }
+
     const outboxStore = options.outboxStore ?? mongoDeps?.outboxStore;
     let poller: OutboxPoller | undefined;
     if (outboxStore) {
@@ -280,6 +243,8 @@ export async function bootWorkerRuntime(
         queues: {
           [SOCIAL_PUBLISH_QUEUE]: socialQueue,
           [OMNICHANNEL_DISPATCH_QUEUE]: messagingQueue,
+          [ADS_DISPATCH_QUEUE]: adsDispatchQueue,
+          [CAPI_DISPATCH_QUEUE]: capiDispatchQueue,
         },
       });
       poller.start(env.OUTBOX_POLL_INTERVAL_MS);
@@ -287,15 +252,41 @@ export async function bootWorkerRuntime(
 
     const shutdown = async (): Promise<void> => {
       await poller?.stop();
-      await Promise.all([socialWorker.close(), messagingWorker.close()]);
-      await Promise.all([socialQueue.close(), messagingQueue.close()]);
+      await Promise.all([
+        socialWorker.close(),
+        messagingWorker.close(),
+        adsDispatchWorker.close(),
+        adsSyncWorker.close(),
+        capiDispatchWorker.close(),
+      ]);
+      await Promise.all([
+        socialQueue.close(),
+        messagingQueue.close(),
+        adsDispatchQueue.close(),
+        adsSyncQueue.close(),
+        capiDispatchQueue.close(),
+      ]);
       if (ownsRedis) {
         await redis.quit();
       }
       await mongoDisconnect?.();
     };
 
-    return { env, socialQueue, messagingQueue, socialWorker, messagingWorker, poller, shutdown };
+    return {
+      env,
+      socialQueue,
+      messagingQueue,
+      adsDispatchQueue,
+      adsSyncQueue,
+      capiDispatchQueue,
+      socialWorker,
+      messagingWorker,
+      adsDispatchWorker,
+      adsSyncWorker,
+      capiDispatchWorker,
+      poller,
+      shutdown,
+    };
   } catch (err) {
     await mongoDisconnect?.().catch(() => undefined);
     if (ownsRedis) {

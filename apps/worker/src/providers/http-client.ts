@@ -18,9 +18,9 @@ export class ProviderHttpError extends Error {
 export interface JsonRequestOptions {
   provider: string;
   url: string;
-  method?: 'POST' | 'PUT';
+  method?: 'GET' | 'POST' | 'PUT';
   headers?: Record<string, string>;
-  body: unknown;
+  body?: unknown;
   timeoutMs?: number;
   fetchImpl?: FetchLike;
   isFormUrlEncoded?: boolean;
@@ -40,27 +40,33 @@ export async function executeProviderRequest<T = Record<string, unknown>>(
   options: JsonRequestOptions
 ): Promise<JsonResponseResult<T>> {
   const fetchImpl = options.fetchImpl ?? fetch;
+  const method = options.method ?? 'POST';
   const timeoutMs = options.timeoutMs ?? 15_000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   const headers: Record<string, string> = {
-    ...(options.isFormUrlEncoded
-      ? { 'content-type': 'application/x-www-form-urlencoded' }
-      : { 'content-type': 'application/json' }),
+    ...(method === 'GET'
+      ? {}
+      : options.isFormUrlEncoded
+        ? { 'content-type': 'application/x-www-form-urlencoded' }
+        : { 'content-type': 'application/json' }),
     ...(options.headers ?? {}),
   };
 
-  const body = options.isFormUrlEncoded
-    ? new URLSearchParams(options.body as Record<string, string>).toString()
-    : JSON.stringify(options.body);
+  const body =
+    method === 'GET' || options.body === undefined
+      ? undefined
+      : options.isFormUrlEncoded
+        ? new URLSearchParams(options.body as Record<string, string>).toString()
+        : JSON.stringify(options.body);
 
   let response: Response;
   try {
     response = await fetchImpl(options.url, {
-      method: options.method ?? 'POST',
+      method,
       headers,
-      body,
+      ...(body !== undefined ? { body } : {}),
       signal: controller.signal,
     });
   } catch (err) {
