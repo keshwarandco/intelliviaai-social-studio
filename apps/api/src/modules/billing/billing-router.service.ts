@@ -34,8 +34,10 @@ import {
   type StripeCheckoutRequest,
 } from './billing.providers.js';
 import {
+  emitBillingWebhookConversion,
   parseRazorpayWebhookPayload,
   parseStripeWebhookPayload,
+  type BillingConversionRecorder,
   type ParsedWebhookEvent,
 } from './billing.webhooks.js';
 
@@ -93,6 +95,7 @@ export interface BillingRouterOptions {
   indiaSupplierStateCode?: string;
   webBaseUrl?: string;
   adapters?: Partial<PaymentGatewayAdapters>;
+  conversionsService?: BillingConversionRecorder;
   now?: () => Date;
 }
 
@@ -113,6 +116,7 @@ export class BillingRouterService {
   private readonly webBaseUrl: string;
   private readonly allowedOrigin: string;
   private readonly adapters: PaymentGatewayAdapters;
+  private readonly conversionsService?: BillingConversionRecorder;
   private readonly now: () => Date;
 
   constructor(options: BillingRouterOptions = {}) {
@@ -133,6 +137,7 @@ export class BillingRouterService {
         options.adapters?.createStripeCheckoutSession ?? defaults.createStripeCheckoutSession,
       createRazorpayOrder: options.adapters?.createRazorpayOrder ?? defaults.createRazorpayOrder,
     };
+    this.conversionsService = options.conversionsService;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -345,6 +350,13 @@ export class BillingRouterService {
           provider,
           providerEventId: parsed.providerEventId,
         });
+        if (!grant.idempotentReplay) {
+          await emitBillingWebhookConversion({
+            provider,
+            parsed,
+            conversionsService: this.conversionsService,
+          });
+        }
         return {
           received: true,
           duplicate: grant.idempotentReplay,
@@ -363,6 +375,12 @@ export class BillingRouterService {
         throw err;
       }
     }
+
+    await emitBillingWebhookConversion({
+      provider,
+      parsed,
+      conversionsService: this.conversionsService,
+    });
 
     return {
       received: true,

@@ -8,6 +8,7 @@ import { assertRedisNoEviction, type RedisConfigClient } from './config/redis.js
 import {
   createAdsService,
   createBullMqStatsProvider,
+  createConversionsService,
   createEnvPlatformCredentials,
   createLegacyChatResponder,
   createLiveIntegrationProbe,
@@ -83,6 +84,7 @@ export async function startApiServer(
       defaultProbe: liveProbe,
     });
     const creditLedger = new CreditLedgerService();
+    const conversionsService = createConversionsService({ integrationsService });
 
     const app = await buildApiApp({
       jwtSecret: env.JWT_SECRET,
@@ -113,6 +115,7 @@ export async function startApiServer(
         razorpayWebhookSecret: rawEnv.RAZORPAY_WEBHOOK_SECRET,
         indiaSupplierStateCode: rawEnv.INDIA_SUPPLIER_STATE_CODE,
         webBaseUrl: env.WEB_BASE_URL,
+        conversionsService,
       }),
       brandKitService: new BrandKitService(),
       subjectService: new SubjectService(),
@@ -138,6 +141,7 @@ export async function startApiServer(
       }),
       socialPostService: new SocialPostService(),
       adsService: createAdsService({ integrationsService }),
+      conversionsService,
       messagingService: new MessagingService({
         creditLedger,
         integrationsService,

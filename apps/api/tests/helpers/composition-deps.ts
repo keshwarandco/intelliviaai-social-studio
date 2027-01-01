@@ -23,6 +23,10 @@ import { SocialPostService } from '../../src/modules/social/social-post.service.
 import { InMemorySocialPostStore } from '../../src/modules/social/social-post.store.js';
 import { AdsService } from '../../src/modules/ads/ads.service.js';
 import { InMemoryAdsStore } from '../../src/modules/ads/ads.store.js';
+import {
+  ConversionsService,
+  InMemoryConversionEventStore,
+} from '../../src/modules/conversions/conversions.service.js';
 import { MessagingService } from '../../src/modules/messaging/messaging.service.js';
 import { InMemoryMessagingStore } from '../../src/modules/messaging/messaging.store.js';
 import { LegacyService } from '../../src/modules/legacy-bridge/legacy.service.js';
@@ -210,6 +214,12 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     integrationsService,
     enqueueOutbox: async () => ({}),
   });
+  const conversionsService = new ConversionsService({
+    store: new InMemoryConversionEventStore(),
+    integrationsService,
+    getWorkspaceCurrency: async () => uk.currency,
+    enqueueOutbox: async () => ({}),
+  });
   const messagingService = new MessagingService({
     store: new InMemoryMessagingStore(),
     creditLedger,
@@ -248,6 +258,7 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     videoStudioService,
     socialPostService,
     adsService,
+    conversionsService,
     messagingService,
     legacyService,
     ...overrides,

@@ -4,6 +4,8 @@ import { MongoAiMediaJobStore } from '../modules/ai-studio/ai-media-job.store.js
 import { VideoStudioService } from '../modules/ai-studio/video-studio.service.js';
 import { AdsService } from '../modules/ads/ads.service.js';
 import { MongoAdsStore } from '../modules/ads/ads.store.js';
+import { ConversionsService } from '../modules/conversions/conversions.service.js';
+import { MongoConversionEventStore } from '../modules/conversions/conversions.store.js';
 import { MongoSocialPostStore } from '../modules/social/social-post.store.js';
 import type {
   IntegrationsService,
@@ -271,6 +273,22 @@ export function createAdsService(options: {
   return new AdsService({
     store: new MongoAdsStore(),
     socialPostStore: new MongoSocialPostStore(),
+    integrationsService: options.integrationsService,
+  });
+}
+
+/**
+ * Instantiates ConversionsService backed by MongoConversionEventStore for SHA-256 PII
+ * CAPI/Enhanced Conversions tracking and outbox dispatch.
+ */
+export function createConversionsService(options: {
+  integrationsService: Pick<
+    IntegrationsService,
+    'resolveProviderCredentials' | 'resolveCredentialsByIntegrationId' | 'listIntegrations'
+  >;
+}): ConversionsService {
+  return new ConversionsService({
+    store: new MongoConversionEventStore(),
     integrationsService: options.integrationsService,
   });
 }

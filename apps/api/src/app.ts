@@ -27,6 +27,8 @@ import { registerSocialRoutes } from './modules/social/social.routes.js';
 import type { SocialPostService } from './modules/social/social-post.service.js';
 import { registerAdsRoutes } from './modules/ads/ads.routes.js';
 import type { AdsService } from './modules/ads/ads.service.js';
+import { registerConversionRoutes } from './modules/conversions/conversions.routes.js';
+import type { ConversionsService } from './modules/conversions/conversions.service.js';
 import { registerMessagingRoutes } from './modules/messaging/messaging.routes.js';
 import type { MessagingService } from './modules/messaging/messaging.service.js';
 import { registerLegacyRoutes } from './modules/legacy-bridge/legacy.routes.js';
@@ -61,6 +63,7 @@ export interface ApiAppDeps {
   videoStudioService?: VideoStudioService;
   socialPostService: SocialPostService;
   adsService?: AdsService;
+  conversionsService?: ConversionsService;
   messagingService: MessagingService;
   legacyService: LegacyService;
 }
@@ -149,6 +152,12 @@ export async function buildApiApp(deps: ApiAppDeps): Promise<FastifyInstance> {
   if (deps.adsService) {
     registerAdsRoutes(app, {
       adsService: deps.adsService,
+    });
+  }
+
+  if (deps.conversionsService) {
+    registerConversionRoutes(app, {
+      conversionsService: deps.conversionsService,
     });
   }
 

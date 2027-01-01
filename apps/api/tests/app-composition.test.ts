@@ -64,6 +64,8 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
       { method: 'GET', url: '/api/v1/ads/campaigns' },
       { method: 'POST', url: '/api/v1/ads/campaigns' },
       { method: 'POST', url: '/api/v1/ads/boost' },
+      { method: 'GET', url: '/api/v1/conversions' },
+      { method: 'POST', url: '/api/v1/conversions' },
       { method: 'POST', url: '/api/v1/ai/copy' },
       { method: 'POST', url: '/api/v1/ai/video' },
       { method: 'POST', url: '/api/v1/ai/creative-pack' },

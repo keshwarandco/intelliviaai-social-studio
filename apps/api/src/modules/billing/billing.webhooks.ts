@@ -31,6 +31,22 @@ const RAZORPAY_STATUS_MAP: Record<string, SubscriptionStatus> = {
   'subscription.cancelled': 'canceled',
 };
 
+export interface BillingConversionAttribution {
+  email?: string;
+  phone?: string;
+  fbp?: string;
+  fbc?: string;
+  gclid?: string;
+  eventSourceUrl?: string;
+}
+
+export interface BillingConversionRecorder {
+  recordAndQueueConversion(
+    ctx: { workspaceId: string; organizationId: string },
+    input: Record<string, unknown>
+  ): Promise<unknown>;
+}
+
 export interface ParsedWebhookEvent {
   ignored: boolean;
   providerEventId: string;
@@ -48,6 +64,8 @@ export interface ParsedWebhookEvent {
   currency?: SupportedCurrency;
   gstSummary?: IndiaGstInvoiceSummary;
   metadata?: Record<string, string>;
+  qualifyingConversion?: boolean;
+  conversionAttribution?: BillingConversionAttribution;
 }
 
 function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
@@ -204,6 +222,11 @@ export function parseStripeWebhookPayload(rawBody: string): ParsedWebhookEvent {
       ? (rawCurrency as SupportedCurrency)
       : undefined;
 
+  const customerDetails = asPlainRecord(obj.customer_details);
+  const qualifyingConversion =
+    (eventType === 'checkout.session.completed' && obj.payment_status === 'paid') ||
+    eventType === 'invoice.paid';
+
   return {
     ignored: false,
     providerEventId,
@@ -220,6 +243,17 @@ export function parseStripeWebhookPayload(rawBody: string): ParsedWebhookEvent {
     amountMinor,
     currency,
     metadata: isOneTimePack && purchasedPlanCode ? { purchasedPlanCode } : undefined,
+    qualifyingConversion,
+    conversionAttribution: qualifyingConversion
+      ? {
+          email: asString(customerDetails?.email) ?? asString(obj.customer_email),
+          phone: asString(customerDetails?.phone) ?? asString(obj.customer_phone),
+          fbp: asString(metadata.fbp),
+          fbc: asString(metadata.fbc),
+          gclid: asString(metadata.gclid),
+          eventSourceUrl: asString(metadata.eventSourceUrl),
+        }
+      : undefined,
   };
 }
 
@@ -322,6 +356,11 @@ export function parseRazorpayWebhookPayload(
       ? rawAmount
       : undefined;
 
+  const qualifyingConversion =
+    eventType === 'payment.captured' ||
+    eventType === 'order.paid' ||
+    eventType === 'subscription.charged';
+
   return {
     ignored: false,
     providerEventId,
@@ -339,5 +378,53 @@ export function parseRazorpayWebhookPayload(
     currency,
     gstSummary,
     metadata: isOneTimePack && purchasedPlanCode ? { purchasedPlanCode } : undefined,
+    qualifyingConversion,
+    conversionAttribution: qualifyingConversion
+      ? {
+          email: asString(paymentEntity?.email),
+          phone: asString(paymentEntity?.contact),
+          fbp: asString(notes.fbp),
+          fbc: asString(notes.fbc),
+          gclid: asString(notes.gclid),
+          eventSourceUrl: asString(notes.eventSourceUrl),
+        }
+      : undefined,
   };
+}
+
+/**
+ * Best-effort CAPI conversion emission on qualifying paid checkout webhooks carrying `workspaceId`.
+ * Never throws so unconfigured or failing conversion pipelines cannot break billing webhooks.
+ */
+export async function emitBillingWebhookConversion(options: {
+  provider: 'stripe' | 'razorpay';
+  parsed: ParsedWebhookEvent;
+  conversionsService?: BillingConversionRecorder;
+}): Promise<boolean> {
+  const { provider, parsed, conversionsService } = options;
+  if (!conversionsService || !parsed.qualifyingConversion || !parsed.workspaceId || !parsed.organizationId) {
+    return false;
+  }
+  try {
+    const attr = parsed.conversionAttribution ?? {};
+    await conversionsService.recordAndQueueConversion(
+      { workspaceId: parsed.workspaceId, organizationId: parsed.organizationId },
+      {
+        idempotencyKey: `capi:${parsed.topUpIdempotencyKey ?? `billing:${provider}:${parsed.providerEventId}`}`,
+        source: 'checkout_payment',
+        eventName: 'Purchase',
+        ...(parsed.amountMinor !== undefined ? { valueMinor: parsed.amountMinor } : {}),
+        ...(parsed.currency ? { currency: parsed.currency } : {}),
+        ...(attr.email ? { email: attr.email } : {}),
+        ...(attr.phone ? { phone: attr.phone } : {}),
+        ...(attr.fbp ? { fbp: attr.fbp } : {}),
+        ...(attr.fbc ? { fbc: attr.fbc } : {}),
+        ...(attr.gclid ? { gclid: attr.gclid } : {}),
+        ...(attr.eventSourceUrl ? { eventSourceUrl: attr.eventSourceUrl } : {}),
+      }
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
