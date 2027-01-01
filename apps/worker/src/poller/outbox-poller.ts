@@ -43,7 +43,8 @@ export type WorkerQueueName =
   | 'social-publish'
   | 'omnichannel-dispatch'
   | 'ads-dispatch'
-  | 'capi-dispatch';
+  | 'capi-dispatch'
+  | 'journey-step';
 
 export interface OutboxPollerOptions {
   store: OutboxStore;
@@ -68,6 +69,7 @@ const EVENT_QUEUE_MAP: Record<string, WorkerQueueName> = {
   'ads.campaign.launch': 'ads-dispatch',
   'ads.campaign.status_update': 'ads-dispatch',
   'conversion.dispatch.requested': 'capi-dispatch',
+  'journey.step.due': 'journey-step',
 };
 
 /**

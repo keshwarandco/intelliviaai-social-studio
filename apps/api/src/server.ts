@@ -11,6 +11,7 @@ import {
   createConversionsService,
   createEnvPlatformCredentials,
   createInboxService,
+  createJourneysService,
   createLegacyChatResponder,
   createLiveIntegrationProbe,
   createVideoStudioService,
@@ -160,6 +161,7 @@ export async function startApiServer(
       conversionsService,
       messagingService,
       inboxService,
+      journeysService: createJourneysService(),
       legacyService: new LegacyService({
         jwtSecret: env.JWT_SECRET,
         chatResponder: createLegacyChatResponder({ rawEnv, integrationsService }),

@@ -70,6 +70,8 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
       { method: 'POST', url: '/api/v1/ai/video' },
       { method: 'POST', url: '/api/v1/ai/creative-pack' },
       { method: 'POST', url: '/api/v1/messaging/send' },
+      { method: 'GET', url: '/api/v1/journeys' },
+      { method: 'POST', url: '/api/v1/journeys' },
       { method: 'POST', url: '/api/v1/compliance/dsar/export' },
       { method: 'GET', url: '/api/leads' },
     ];

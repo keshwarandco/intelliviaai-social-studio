@@ -40,6 +40,11 @@ import {
   createCapiDispatchWorker,
   type CapiDispatchDeps,
 } from './queues/capi-dispatch.worker.js';
+import {
+  createJourneyStepWorker,
+  JOURNEY_STEP_QUEUE,
+  type JourneyStepDeps,
+} from './queues/journey-step.worker.js';
 import type { FetchLike } from './providers/http-client.js';
 import {
   createDefaultMessagingAdapters,
@@ -79,6 +84,7 @@ export interface WorkerRuntimeOptions {
   saveDeliveryReceipt?: (receipt: DeliveryReceiptRecord) => Promise<void>;
   adsRepo?: Omit<AdsDispatchDeps, 'meta' | 'google' | 'linkedin'> & Omit<AdsSyncDeps, 'meta' | 'google' | 'linkedin'>;
   conversionsRepo?: Omit<CapiDispatchDeps, 'metaCapi' | 'googleEnhanced'>;
+  journeysRepo?: JourneyStepDeps;
 }
 
 export interface WorkerRuntimeHandle {
@@ -88,11 +94,13 @@ export interface WorkerRuntimeHandle {
   adsDispatchQueue: Queue;
   adsSyncQueue: Queue;
   capiDispatchQueue: Queue;
+  journeyStepQueue: Queue;
   socialWorker: Worker;
   messagingWorker: Worker;
   adsDispatchWorker: Worker;
   adsSyncWorker: Worker;
   capiDispatchWorker: Worker;
+  journeyStepWorker: Worker;
   poller?: OutboxPoller;
   shutdown: () => Promise<void>;
 }
@@ -150,6 +158,7 @@ export async function bootWorkerRuntime(
     const adsDispatchQueue = new Queue(ADS_DISPATCH_QUEUE, { connection, prefix: bullPrefix });
     const adsSyncQueue = new Queue(ADS_SYNC_QUEUE, { connection, prefix: bullPrefix });
     const capiDispatchQueue = new Queue(CAPI_DISPATCH_QUEUE, { connection, prefix: bullPrefix });
+    const journeyStepQueue = new Queue(JOURNEY_STEP_QUEUE, { connection, prefix: bullPrefix });
 
     const leaseManager = createRedisLeaseManager(redis);
     const socialRepo: SocialPublishRepo = {
@@ -221,6 +230,23 @@ export async function bootWorkerRuntime(
         saveDeliveryOutcome: failMissingRepo,
       },
     });
+    const journeysRepo = options.journeysRepo ?? mongoDeps?.journeysRepo;
+    const journeyStepWorker = createJourneyStepWorker({
+      connection,
+      concurrency: env.WORKER_CONCURRENCY,
+      prefix: bullPrefix,
+      deps: journeysRepo ?? {
+        loadJourney: failMissingRepo,
+        loadEnrollment: failMissingRepo,
+        loadContact: failMissingRepo,
+        checkCompliance: failMissingRepo,
+        sendMessage: failMissingRepo,
+        callWebhook: failMissingRepo,
+        createTask: failMissingRepo,
+        saveEnrollmentState: failMissingRepo,
+        scheduleNextStep: failMissingRepo,
+      },
+    });
 
     if (adsRepo && rawEnv.ENABLE_HOURLY_ADS_SYNC !== 'false') {
       await adsSyncQueue.add(
@@ -245,6 +271,7 @@ export async function bootWorkerRuntime(
           [OMNICHANNEL_DISPATCH_QUEUE]: messagingQueue,
           [ADS_DISPATCH_QUEUE]: adsDispatchQueue,
           [CAPI_DISPATCH_QUEUE]: capiDispatchQueue,
+          [JOURNEY_STEP_QUEUE]: journeyStepQueue,
         },
       });
       poller.start(env.OUTBOX_POLL_INTERVAL_MS);
@@ -258,6 +285,7 @@ export async function bootWorkerRuntime(
         adsDispatchWorker.close(),
         adsSyncWorker.close(),
         capiDispatchWorker.close(),
+        journeyStepWorker.close(),
       ]);
       await Promise.all([
         socialQueue.close(),
@@ -265,6 +293,7 @@ export async function bootWorkerRuntime(
         adsDispatchQueue.close(),
         adsSyncQueue.close(),
         capiDispatchQueue.close(),
+        journeyStepQueue.close(),
       ]);
       if (ownsRedis) {
         await redis.quit();
@@ -279,11 +308,13 @@ export async function bootWorkerRuntime(
       adsDispatchQueue,
       adsSyncQueue,
       capiDispatchQueue,
+      journeyStepQueue,
       socialWorker,
       messagingWorker,
       adsDispatchWorker,
       adsSyncWorker,
       capiDispatchWorker,
+      journeyStepWorker,
       poller,
       shutdown,
     };

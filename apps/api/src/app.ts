@@ -33,6 +33,8 @@ import { registerMessagingRoutes } from './modules/messaging/messaging.routes.js
 import type { MessagingService } from './modules/messaging/messaging.service.js';
 import { registerInboxRoutes } from './modules/inbox/inbox.routes.js';
 import type { InboxService } from './modules/inbox/inbox.service.js';
+import { registerJourneysRoutes } from './modules/journeys/journeys.routes.js';
+import type { JourneysService } from './modules/journeys/journeys.service.js';
 import { registerLegacyRoutes } from './modules/legacy-bridge/legacy.routes.js';
 import type { LegacyService } from './modules/legacy-bridge/legacy.service.js';
 
@@ -68,6 +70,7 @@ export interface ApiAppDeps {
   conversionsService?: ConversionsService;
   messagingService: MessagingService;
   inboxService?: InboxService;
+  journeysService?: JourneysService;
   legacyService: LegacyService;
 }
 
@@ -171,6 +174,12 @@ export async function buildApiApp(deps: ApiAppDeps): Promise<FastifyInstance> {
   if (deps.inboxService) {
     registerInboxRoutes(app, {
       inboxService: deps.inboxService,
+    });
+  }
+
+  if (deps.journeysService) {
+    registerJourneysRoutes(app, {
+      journeysService: deps.journeysService,
     });
   }
 

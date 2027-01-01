@@ -58,6 +58,17 @@ describe('bootWorkerRuntime standalone Mongo/OutboxPoller lifecycle', () => {
         resolveTargetCredentials: vi.fn(),
         saveDeliveryOutcome: vi.fn(),
       },
+      journeysRepo: {
+        loadJourney: vi.fn(),
+        loadEnrollment: vi.fn(),
+        loadContact: vi.fn(),
+        checkCompliance: vi.fn(),
+        sendMessage: vi.fn(),
+        callWebhook: vi.fn(),
+        createTask: vi.fn(),
+        saveEnrollmentState: vi.fn(),
+        scheduleNextStep: vi.fn(),
+      },
       resolveMessagingCredentials: vi.fn().mockResolvedValue(null),
       messagingPreflight: vi.fn().mockResolvedValue({ allowed: true }),
       creditLedger: { refundReservation: vi.fn(), settleReservation: vi.fn() },
@@ -96,8 +107,8 @@ describe('bootWorkerRuntime standalone Mongo/OutboxPoller lifecycle', () => {
     );
 
     await runtime.shutdown();
-    expect(mockState.workerClose).toHaveBeenCalledTimes(5);
-    expect(mockState.queueClose).toHaveBeenCalledTimes(5);
+    expect(mockState.workerClose).toHaveBeenCalledTimes(6);
+    expect(mockState.queueClose).toHaveBeenCalledTimes(6);
     expect(mockState.pollerDisconnect).toHaveBeenCalledTimes(1);
   });
 
