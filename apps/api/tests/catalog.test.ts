@@ -1,0 +1,700 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import Fastify from 'fastify';
+import cookie from '@fastify/cookie';
+import mongoose from 'mongoose';
+import { INDUSTRY_PACK_IDS, getRegulationProfile } from '@intellivia/shared';
+import { BrandKitModel } from '../src/models/brand-kit.model.js';
+import { MarketingSubjectModel } from '../src/models/marketing-subject.model.js';
+import {
+  BrandKitService,
+  type BrandKitStore,
+  type StoredBrandKit,
+} from '../src/modules/catalog/brand-kit.service.js';
+import {
+  SubjectService,
+  buildCatalogPayload,
+  validateSubjectByType,
+  type StoredMarketingSubject,
+  type SubjectStore,
+} from '../src/modules/catalog/subject.service.js';
+
+function createInMemoryBrandKitStore(): BrandKitStore & { records: Map<string, StoredBrandKit> } {
+  const records = new Map<string, StoredBrandKit>();
+  return {
+    records,
+    async findByWorkspaceId(workspaceId) {
+      const found = records.get(workspaceId);
+      return found ? { ...found } : null;
+    },
+    async upsertByWorkspaceId(workspaceId, data) {
+      const existing = records.get(workspaceId);
+      const now = new Date();
+      const stored: StoredBrandKit = {
+        id: existing?.id ?? new mongoose.Types.ObjectId().toHexString(),
+        workspaceId,
+        ...data,
+        defaultAspectRatios: [...data.defaultAspectRatios],
+        targetAudiences: [...data.targetAudiences],
+        valuePropositions: [...data.valuePropositions],
+        proofPoints: [...data.proofPoints],
+        ctaStyles: [...data.ctaStyles],
+        prohibitedClaims: [...data.prohibitedClaims],
+        mandatoryDisclaimers: [...data.mandatoryDisclaimers],
+        contentPillars: [...data.contentPillars],
+        suggestedSequences: [...data.suggestedSequences],
+        posterArchetypes: [...data.posterArchetypes],
+        funnelTemplates: [...data.funnelTemplates],
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      records.set(workspaceId, stored);
+      return { ...stored };
+    },
+  };
+}
+
+function createInMemorySubjectStore(): SubjectStore & { records: Map<string, StoredMarketingSubject> } {
+  const records = new Map<string, StoredMarketingSubject>();
+  return {
+    records,
+    async listByWorkspace(workspaceId, filter) {
+      const searchLower = filter?.search?.toLowerCase();
+      const results: StoredMarketingSubject[] = [];
+      for (const rec of records.values()) {
+        if (rec.workspaceId !== workspaceId) continue;
+        if (filter?.subjectType && rec.subjectType !== filter.subjectType) continue;
+        if (filter?.status && rec.status !== filter.status) continue;
+        if (filter?.category && rec.category !== filter.category) continue;
+        if (searchLower) {
+          const hay = `${rec.title} ${rec.subtitle ?? ''} ${rec.description ?? ''}`.toLowerCase();
+          if (!hay.includes(searchLower)) continue;
+        }
+        results.push({ ...rec });
+      }
+      return results.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
+    },
+    async findById(workspaceId, subjectId) {
+      const found = records.get(subjectId);
+      if (!found || found.workspaceId !== workspaceId) return null;
+      return { ...found };
+    },
+    async create(data) {
+      const id = new mongoose.Types.ObjectId().toHexString();
+      const now = new Date();
+      const stored: StoredMarketingSubject = {
+        ...data,
+        id,
+        pricing: data.pricing ? { ...data.pricing } : undefined,
+        mediaAssets: [...data.mediaAssets],
+        attributes: { ...data.attributes },
+        complianceFacts: [...data.complianceFacts],
+        createdAt: now,
+        updatedAt: now,
+      };
+      records.set(id, stored);
+      return { ...stored };
+    },
+    async updateById(workspaceId, subjectId, data) {
+      const existing = records.get(subjectId);
+      if (!existing || existing.workspaceId !== workspaceId) return null;
+      const updated: StoredMarketingSubject = {
+        ...existing,
+        ...data,
+        pricing: data.pricing ? { ...data.pricing } : undefined,
+        mediaAssets: [...data.mediaAssets],
+        attributes: { ...data.attributes },
+        complianceFacts: [...data.complianceFacts],
+        updatedAt: new Date(),
+      };
+      records.set(subjectId, updated);
+      return { ...updated };
+    },
+    async deleteById(workspaceId, subjectId) {
+      const existing = records.get(subjectId);
+      if (!existing || existing.workspaceId !== workspaceId) return false;
+      records.delete(subjectId);
+      return true;
+    },
+  };
+}
+import { registerCatalogRoutes } from '../src/modules/catalog/catalog.routes.js';
+import { MissingTenantScopeError } from '../src/plugins/tenant-plugin.js';
+import { configureAuthGuard, signAccessToken } from '../src/plugins/auth-guard.js';
+import { createInMemoryAuthStore, TEST_JWT_SECRET } from './helpers/auth-test-app.js';
+
+describe('BrandKit + polymorphic MarketingSubject catalog', () => {
+  it('supports healthcare consultation in UK and D2C SKU in India with verified complianceFacts', () => {
+    const clinic = validateSubjectByType({
+      subjectType: 'profession_consultation',
+      title: 'Private Dental Implant Consult',
+      pricing: { amount: 150, currency: 'GBP', billingPeriod: 'one_time' },
+      attributes: { practitioner: 'Dr. Smith', clinicCity: 'London' },
+      complianceFacts: ['GDC registered clinic'],
+    });
+    const sku = validateSubjectByType({
+      subjectType: 'product',
+      title: 'Ayurvedic Hair Serum',
+      pricing: { amount: 899, currency: 'INR', billingPeriod: 'one_time' },
+      attributes: { sku: 'AHS-100', stock: 45 },
+      complianceFacts: ['Dermatologically tested batch #42'],
+    });
+    expect(buildCatalogPayload(clinic).currency).toBe('GBP');
+    expect(buildCatalogPayload(sku).attributes.sku).toBe('AHS-100');
+  });
+
+  it('rejects prototype-polluting attributes, non-http(s) URLs, and invalid typed product attributes', () => {
+    const protoPayload = JSON.parse(
+      '{"subjectType":"product","title":"Serum","attributes":{"__proto__":{"polluted":true}}}'
+    );
+    expect(() => validateSubjectByType(protoPayload)).toThrow();
+
+    expect(() =>
+      validateSubjectByType({
+        subjectType: 'product',
+        title: 'Serum',
+        attributes: { nested: JSON.parse('{"constructor":{"prototype":{"x":1}}}') },
+      })
+    ).toThrow();
+
+    expect(() =>
+      validateSubjectByType({
+        subjectType: 'service',
+        title: 'Audit',
+        landingUrl: 'javascript:alert(1)',
+      })
+    ).toThrow();
+
+    expect(() =>
+      validateSubjectByType({
+        subjectType: 'service',
+        title: 'Audit',
+        bookingUrl: 'data:text/html,<h1>x</h1>',
+      })
+    ).toThrow();
+
+    expect(() =>
+      validateSubjectByType({
+        subjectType: 'product',
+        title: 'Serum',
+        mediaAssets: ['ftp://files.example.com/serum.png'],
+      })
+    ).toThrow();
+
+    expect(() =>
+      validateSubjectByType({
+        subjectType: 'product',
+        title: 'Serum',
+        attributes: { sku: 'AHS-100', stock: -5 },
+      })
+    ).toThrow();
+  });
+
+  it('attaches tenantPlugin and unique workspaceId index on BrandKit and MarketingSubject models', async () => {
+    await expect(BrandKitModel.find({})).rejects.toBeInstanceOf(MissingTenantScopeError);
+    await expect(BrandKitModel.aggregate([{ $group: { _id: '$tone' } }])).rejects.toBeInstanceOf(
+      MissingTenantScopeError
+    );
+
+    await expect(MarketingSubjectModel.find({})).rejects.toBeInstanceOf(MissingTenantScopeError);
+    await expect(
+      MarketingSubjectModel.aggregate([{ $group: { _id: '$subjectType' } }])
+    ).rejects.toBeInstanceOf(MissingTenantScopeError);
+
+    const uniqueWsIndex = BrandKitModel.schema
+      .indexes()
+      .find(([spec, opts]) => spec.workspaceId === 1 && opts?.unique === true);
+    expect(uniqueWsIndex).toBeDefined();
+
+    const wsId = new mongoose.Types.ObjectId();
+    const validBrandKit = new BrandKitModel({
+      workspaceId: wsId,
+      brandName: 'Northstar Dental',
+      primaryColor: '#0F172A',
+      lightLogoUrl: 'https://cdn.example.com/logo-light.svg',
+      tone: 'clinical',
+      currency: 'GBP',
+    });
+    await expect(validBrandKit.validate()).resolves.toBeUndefined();
+
+    const badBrandKit = new BrandKitModel({
+      workspaceId: wsId,
+      brandName: 'Northstar Dental',
+      lightLogoUrl: 'javascript:alert(1)',
+    });
+    await expect(badBrandKit.validate()).rejects.toBeDefined();
+
+    const validSubject = new MarketingSubjectModel({
+      workspaceId: wsId,
+      subjectType: 'property',
+      title: 'Skyline Residence 3B',
+      pricing: { amount: 450000, currency: 'GBP', billingPeriod: 'one_time' },
+      landingUrl: 'https://example.com/skyline-3b',
+      mediaAssets: ['https://cdn.example.com/skyline-1.jpg'],
+      attributes: { bedrooms: 3, carpetAreaSqFt: 1450 },
+      complianceFacts: ['EPC Rating A'],
+    });
+    await expect(validSubject.validate()).resolves.toBeUndefined();
+  });
+});
+
+describe('Catalog HTTP routes, IndustryPack seeding, RBAC, and tenant isolation', () => {
+  const appsToClose: Array<{ close: () => Promise<void> }> = [];
+
+  afterEach(async () => {
+    while (appsToClose.length > 0) {
+      await appsToClose.pop()?.close();
+    }
+  });
+
+  async function buildCatalogTestApp() {
+    const authStore = createInMemoryAuthStore();
+    const brandKitStore = createInMemoryBrandKitStore();
+    const subjectStore = createInMemorySubjectStore();
+
+    const orgAId = new mongoose.Types.ObjectId().toHexString();
+    const orgBId = new mongoose.Types.ObjectId().toHexString();
+    const wsAId = new mongoose.Types.ObjectId().toHexString();
+    const wsBId = new mongoose.Types.ObjectId().toHexString();
+    const adminAId = new mongoose.Types.ObjectId().toHexString();
+    const managerAId = new mongoose.Types.ObjectId().toHexString();
+    const creatorAId = new mongoose.Types.ObjectId().toHexString();
+    const analystAId = new mongoose.Types.ObjectId().toHexString();
+    const ownerBId = new mongoose.Types.ObjectId().toHexString();
+
+    const uk = getRegulationProfile('GB');
+    const india = getRegulationProfile('IN');
+
+    authStore.seedOrganization({
+      id: orgAId,
+      name: 'Org Alpha',
+      slug: 'org-alpha',
+      dataRegion: uk.dataRegion,
+      billingCountry: 'GB',
+      primaryCurrency: uk.currency,
+      creditBalance: 0,
+      status: 'active',
+      ownerUserId: adminAId,
+    });
+    authStore.seedWorkspace({
+      id: wsAId,
+      organizationId: orgAId,
+      name: 'Alpha Healthcare',
+      slug: 'alpha-healthcare',
+      country: 'GB',
+      currency: uk.currency,
+      timezone: uk.defaultTimezone,
+      locale: uk.defaultLocale,
+      dataRegion: uk.dataRegion,
+      status: 'active',
+    });
+    authStore.seedMembership({
+      organizationId: orgAId,
+      workspaceId: wsAId,
+      userId: adminAId,
+      role: 'WORKSPACE_ADMIN',
+      status: 'active',
+    });
+    authStore.seedMembership({
+      organizationId: orgAId,
+      workspaceId: wsAId,
+      userId: managerAId,
+      role: 'MARKETING_MANAGER',
+      status: 'active',
+    });
+    authStore.seedMembership({
+      organizationId: orgAId,
+      workspaceId: wsAId,
+      userId: creatorAId,
+      role: 'CREATOR',
+      status: 'active',
+    });
+    authStore.seedMembership({
+      organizationId: orgAId,
+      workspaceId: wsAId,
+      userId: analystAId,
+      role: 'ANALYST_READONLY',
+      status: 'active',
+    });
+
+    authStore.seedOrganization({
+      id: orgBId,
+      name: 'Org Beta',
+      slug: 'org-beta',
+      dataRegion: india.dataRegion,
+      billingCountry: 'IN',
+      primaryCurrency: india.currency,
+      creditBalance: 0,
+      status: 'active',
+      ownerUserId: ownerBId,
+    });
+    authStore.seedWorkspace({
+      id: wsBId,
+      organizationId: orgBId,
+      name: 'Beta D2C',
+      slug: 'beta-d2c',
+      country: 'IN',
+      currency: india.currency,
+      timezone: india.defaultTimezone,
+      locale: india.defaultLocale,
+      dataRegion: india.dataRegion,
+      status: 'active',
+    });
+    authStore.seedMembership({
+      organizationId: orgBId,
+      workspaceId: wsBId,
+      userId: ownerBId,
+      role: 'ORG_OWNER',
+      status: 'active',
+    });
+
+    const app = Fastify({ logger: false });
+    await app.register(cookie);
+    configureAuthGuard(app, {
+      jwtSecret: TEST_JWT_SECRET,
+      resolveMembership: (input) => authStore.resolveMembership(input),
+    });
+
+    const brandKitService = new BrandKitService({
+      store: brandKitStore,
+      getWorkspaceDefaults: async (workspaceId) => {
+        const ws = authStore.workspaces.get(workspaceId);
+        if (!ws) return null;
+        return {
+          name: ws.name,
+          country: ws.country,
+          currency: ws.currency,
+          locale: ws.locale,
+        };
+      },
+    });
+    const subjectService = new SubjectService({
+      store: subjectStore,
+    });
+
+    registerCatalogRoutes(app, {
+      brandKitService,
+      subjectService,
+      jwtSecret: TEST_JWT_SECRET,
+    });
+
+    await app.ready();
+    appsToClose.push(app);
+
+    const adminAToken = await signAccessToken(
+      { userId: adminAId, organizationId: orgAId, defaultWorkspaceId: wsAId },
+      TEST_JWT_SECRET
+    );
+    const managerAToken = await signAccessToken(
+      { userId: managerAId, organizationId: orgAId, defaultWorkspaceId: wsAId },
+      TEST_JWT_SECRET
+    );
+    const creatorAToken = await signAccessToken(
+      { userId: creatorAId, organizationId: orgAId, defaultWorkspaceId: wsAId },
+      TEST_JWT_SECRET
+    );
+    const analystAToken = await signAccessToken(
+      { userId: analystAId, organizationId: orgAId, defaultWorkspaceId: wsAId },
+      TEST_JWT_SECRET
+    );
+    const ownerBToken = await signAccessToken(
+      { userId: ownerBId, organizationId: orgBId, defaultWorkspaceId: wsBId },
+      TEST_JWT_SECRET
+    );
+
+    return {
+      app,
+      wsAId,
+      wsBId,
+      adminAToken,
+      managerAToken,
+      creatorAToken,
+      analystAToken,
+      ownerBToken,
+    };
+  }
+
+  it('lists industry packs, applies pack seeding, and enforces RBAC on BrandKit routes', async () => {
+    const { app, wsAId, wsBId, adminAToken, managerAToken, creatorAToken, analystAToken, ownerBToken } =
+      await buildCatalogTestApp();
+
+    // Unauthenticated rejected with 401
+    expect((await app.inject({ method: 'GET', url: '/api/v1/industry-packs' })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'GET', url: '/api/v1/brand-kit' })).statusCode).toBe(401);
+
+    // Authenticated CREATOR can list all 8 industry packs without X-Workspace-Id
+    const packsRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/industry-packs',
+      headers: { authorization: `Bearer ${creatorAToken}` },
+    });
+    expect(packsRes.statusCode).toBe(200);
+    const packsBody = packsRes.json();
+    expect(packsBody.industryPacks).toHaveLength(INDUSTRY_PACK_IDS.length);
+
+    // CREATOR and ANALYST_READONLY cannot mutate BrandKit -> 403
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/brand-kit/apply-pack',
+          headers: { authorization: `Bearer ${creatorAToken}`, 'x-workspace-id': wsAId },
+          payload: { packId: 'healthcare_clinic' },
+        })
+      ).statusCode
+    ).toBe(403);
+
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: '/api/v1/brand-kit',
+          headers: { authorization: `Bearer ${analystAToken}`, 'x-workspace-id': wsAId },
+          payload: { brandName: 'Blocked Update' },
+        })
+      ).statusCode
+    ).toBe(403);
+
+    // Initial GET before setup returns null
+    const emptyBrandKitRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/brand-kit',
+      headers: { authorization: `Bearer ${creatorAToken}`, 'x-workspace-id': wsAId },
+    });
+    expect(emptyBrandKitRes.statusCode).toBe(200);
+    expect(emptyBrandKitRes.json().brandKit).toBeNull();
+
+    // MARKETING_MANAGER applies healthcare_clinic pack to UK workspace -> seeds GB defaults & pack pillars
+    const applyRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/brand-kit/apply-pack',
+      headers: { authorization: `Bearer ${managerAToken}`, 'x-workspace-id': wsAId },
+      payload: { packId: 'healthcare_clinic' },
+    });
+    expect(applyRes.statusCode).toBe(200);
+    const applied = applyRes.json();
+    expect(applied.brandKit.workspaceId).toBe(wsAId);
+    expect(applied.brandKit.brandName).toBe('Alpha Healthcare');
+    expect(applied.brandKit.industryPackId).toBe('healthcare_clinic');
+    expect(applied.brandKit.tone).toBe('clinical');
+    expect(applied.brandKit.currency).toBe('GBP');
+    expect(applied.brandKit.aiDisclosureEnabled).toBe(true);
+    expect(applied.brandKit.prohibitedClaims).toContain('guaranteed cure');
+    expect(applied.brandKit.mandatoryDisclaimers.length).toBeGreaterThan(0);
+    expect(applied.brandKit.contentPillars).toContain('Patient Education');
+    expect(applied.pack.defaultSubjectType).toBe('profession_consultation');
+
+    // WORKSPACE_ADMIN updates BrandKit via PUT while rejecting invalid logo URL
+    const badPutRes = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/brand-kit',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        brandName: 'Alpha Dental Clinic',
+        lightLogoUrl: 'javascript:alert(1)',
+      },
+    });
+    expect(badPutRes.statusCode).toBe(400);
+
+    const putRes = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/brand-kit',
+      headers: { authorization: `Bearer ${adminAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        brandName: 'Alpha Dental Clinic',
+        primaryColor: '#1E3A8A',
+        lightLogoUrl: 'https://cdn.example.com/alpha-light.png',
+        tone: 'clinical',
+        currency: 'GBP',
+        industryPackId: 'healthcare_clinic',
+      },
+    });
+    expect(putRes.statusCode).toBe(200);
+    expect(putRes.json().brandKit.brandName).toBe('Alpha Dental Clinic');
+    expect(putRes.json().brandKit.primaryColor).toBe('#1E3A8A');
+    expect(putRes.json().brandKit.contentPillars).toContain('Patient Education');
+
+    // Workspace B still has no BrandKit and cannot read Workspace A's BrandKit via header tampering
+    const crossHeaderRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/brand-kit',
+      headers: { authorization: `Bearer ${ownerBToken}`, 'x-workspace-id': wsAId },
+    });
+    expect(crossHeaderRes.statusCode).toBe(403);
+
+    const wsBEmptyRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/brand-kit',
+      headers: { authorization: `Bearer ${ownerBToken}`, 'x-workspace-id': wsBId },
+    });
+    expect(wsBEmptyRes.statusCode).toBe(200);
+    expect(wsBEmptyRes.json().brandKit).toBeNull();
+  });
+
+  it('enforces CRUD, filtering, RBAC, and tenant isolation on polymorphic MarketingSubject routes', async () => {
+    const { app, wsAId, wsBId, managerAToken, creatorAToken, ownerBToken } =
+      await buildCatalogTestApp();
+
+    // CREATOR cannot create a subject -> 403
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/subjects',
+          headers: { authorization: `Bearer ${creatorAToken}`, 'x-workspace-id': wsAId },
+          payload: { subjectType: 'service', title: 'Forbidden Create' },
+        })
+      ).statusCode
+    ).toBe(403);
+
+    // MARKETING_MANAGER creates consultation + course subjects in Workspace A
+    const createConsult = await app.inject({
+      method: 'POST',
+      url: '/api/v1/subjects',
+      headers: { authorization: `Bearer ${managerAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        subjectType: 'profession_consultation',
+        title: 'Private Dental Implant Consult',
+        category: 'Implantology',
+        pricing: { amount: 150, currency: 'GBP', billingPeriod: 'one_time' },
+        bookingUrl: 'https://example.com/book-implant',
+        attributes: { practitioner: 'Dr. Smith', clinicCity: 'London' },
+        complianceFacts: ['GDC registered clinic'],
+      },
+    });
+    expect(createConsult.statusCode).toBe(201);
+    const consultId = createConsult.json().subject.id as string;
+
+    const createEvent = await app.inject({
+      method: 'POST',
+      url: '/api/v1/subjects',
+      headers: { authorization: `Bearer ${managerAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        subjectType: 'course_event',
+        title: 'Oral Hygiene Workshop',
+        pricing: { amount: 0, currency: 'GBP', billingPeriod: 'one_time' },
+        attributes: { capacity: 30, format: 'webinar' },
+        status: 'draft',
+      },
+    });
+    expect(createEvent.statusCode).toBe(201);
+
+    // CREATOR can list and filter subjects -> 200
+    const listFiltered = await app.inject({
+      method: 'GET',
+      url: '/api/v1/subjects?subjectType=profession_consultation&search=implant',
+      headers: { authorization: `Bearer ${creatorAToken}`, 'x-workspace-id': wsAId },
+    });
+    expect(listFiltered.statusCode).toBe(200);
+    expect(listFiltered.json().subjects).toHaveLength(1);
+    expect(listFiltered.json().subjects[0].id).toBe(consultId);
+
+    // CREATOR can GET single subject -> 200, but cannot PATCH or DELETE -> 403
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/v1/subjects/${consultId}`,
+          headers: { authorization: `Bearer ${creatorAToken}`, 'x-workspace-id': wsAId },
+        })
+      ).statusCode
+    ).toBe(200);
+
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/v1/subjects/${consultId}`,
+          headers: { authorization: `Bearer ${creatorAToken}`, 'x-workspace-id': wsAId },
+          payload: { title: 'Blocked Patch' },
+        })
+      ).statusCode
+    ).toBe(403);
+
+    expect(
+      (
+        await app.inject({
+          method: 'DELETE',
+          url: `/api/v1/subjects/${consultId}`,
+          headers: { authorization: `Bearer ${creatorAToken}`, 'x-workspace-id': wsAId },
+        })
+      ).statusCode
+    ).toBe(403);
+
+    // MARKETING_MANAGER patches subject -> 200, and invalid prototype key in patch -> 400
+    const protoPatch = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/subjects/${consultId}`,
+      headers: {
+        authorization: `Bearer ${managerAToken}`,
+        'x-workspace-id': wsAId,
+        'content-type': 'application/json',
+      },
+      payload: '{"attributes":{"__proto__":{"x":1}}}',
+    });
+    expect(protoPatch.statusCode).toBe(400);
+
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/subjects/${consultId}`,
+      headers: { authorization: `Bearer ${managerAToken}`, 'x-workspace-id': wsAId },
+      payload: {
+        pricing: { amount: 175, currency: 'GBP', billingPeriod: 'one_time' },
+        complianceFacts: ['GDC registered clinic', 'CQC inspected'],
+      },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().subject.pricing.amount).toBe(175);
+    expect(patchRes.json().subject.complianceFacts).toHaveLength(2);
+
+    // Workspace B cannot view, update, or delete Workspace A's subject -> 404
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/v1/subjects/${consultId}`,
+          headers: { authorization: `Bearer ${ownerBToken}`, 'x-workspace-id': wsBId },
+        })
+      ).statusCode
+    ).toBe(404);
+
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: `/api/v1/subjects/${consultId}`,
+          headers: { authorization: `Bearer ${ownerBToken}`, 'x-workspace-id': wsBId },
+          payload: { title: 'Cross Tenant Tamper' },
+        })
+      ).statusCode
+    ).toBe(404);
+
+    expect(
+      (
+        await app.inject({
+          method: 'DELETE',
+          url: `/api/v1/subjects/${consultId}`,
+          headers: { authorization: `Bearer ${ownerBToken}`, 'x-workspace-id': wsBId },
+        })
+      ).statusCode
+    ).toBe(404);
+
+    // MARKETING_MANAGER deletes subject in Workspace A -> 200, subsequent GET -> 404
+    const delRes = await app.inject({
+      method: 'DELETE',
+      url: `/api/v1/subjects/${consultId}`,
+      headers: { authorization: `Bearer ${managerAToken}`, 'x-workspace-id': wsAId },
+    });
+    expect(delRes.statusCode).toBe(200);
+    expect(delRes.json()).toEqual({ ok: true, id: consultId });
+
+    expect(
+      (
+        await app.inject({
+          method: 'GET',
+          url: `/api/v1/subjects/${consultId}`,
+          headers: { authorization: `Bearer ${creatorAToken}`, 'x-workspace-id': wsAId },
+        })
+      ).statusCode
+    ).toBe(404);
+  });
+});
