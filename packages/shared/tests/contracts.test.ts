@@ -1,0 +1,235 @@
+import { describe, it, expect } from 'vitest';
+import {
+  TARGET_COUNTRIES,
+  getRegulationProfile,
+  roleHasPermission,
+  INDUSTRY_PACKS,
+  PUBLICATION_STATES,
+  VALID_PUBLICATION_TRANSITIONS,
+  LegacyLeadCreateSchema,
+  LegacyChatbotLeadSchema,
+  LegacyChatEventSchema,
+  LegacyChatProxySchema,
+  LegacySubmissionSchema,
+  BrandKitInputSchema,
+  MarketingSubjectInputSchema,
+  SocialPostCreateSchema,
+  CreditReservationInputSchema,
+  CheckoutSessionInputSchema,
+  RegisterSchema,
+  LoginSchema,
+  computeLegacyLeadScore,
+  substituteTemplateVariables,
+} from '../src/index.js';
+
+describe('@intellivia/shared contracts', () => {
+  it('routes India to Razorpay + TRAI DLT 09-21 IST and US to Stripe + A2P 10DLC 08-21', () => {
+    const india = getRegulationProfile('IN');
+    expect(india.paymentGateway).toBe('razorpay');
+    expect(india.currency).toBe('INR');
+    expect(india.quietHours).toEqual({ startHour: 9, endHour: 21 });
+    expect(india.requiresDltSms).toBe(true);
+    expect(india.consentModel).toBe('DPDP');
+    expect(india.smsMode).toBe('trai_dlt');
+
+    const us = getRegulationProfile('US');
+    expect(us.paymentGateway).toBe('stripe');
+    expect(us.currency).toBe('USD');
+    expect(us.requiresA2p10Dlc).toBe(true);
+    expect(us.quietHours).toEqual({ startHour: 8, endHour: 21 });
+    expect(us.consentModel).toBe('CCPA');
+    expect(us.smsMode).toBe('a2p_10dlc');
+  });
+
+  it('defines compliance profiles for all 7 target countries', () => {
+    expect(TARGET_COUNTRIES).toEqual(['GB', 'US', 'AU', 'CA', 'EU', 'NZ', 'IN']);
+
+    expect(getRegulationProfile('GB')).toMatchObject({
+      currency: 'GBP',
+      quietHours: { startHour: 8, endHour: 20 },
+      paymentGateway: 'stripe',
+      consentModel: 'GDPR',
+    });
+    expect(getRegulationProfile('EU')).toMatchObject({
+      currency: 'EUR',
+      quietHours: { startHour: 8, endHour: 20 },
+      paymentGateway: 'stripe',
+      consentModel: 'GDPR',
+    });
+    expect(getRegulationProfile('CA')).toMatchObject({
+      currency: 'CAD',
+      quietHours: { startHour: 8, endHour: 21 },
+      paymentGateway: 'stripe',
+      consentModel: 'CASL',
+      requiresA2p10Dlc: true,
+    });
+    expect(getRegulationProfile('AU')).toMatchObject({
+      currency: 'AUD',
+      quietHours: { startHour: 9, endHour: 20 },
+      paymentGateway: 'stripe',
+      consentModel: 'APPs',
+    });
+    expect(getRegulationProfile('NZ')).toMatchObject({
+      currency: 'NZD',
+      quietHours: { startHour: 9, endHour: 20 },
+      paymentGateway: 'stripe',
+      consentModel: 'NZ_PRIVACY',
+    });
+  });
+
+  it('denies publish permission to CREATOR while allowing approve to APPROVER', () => {
+    expect(roleHasPermission('CREATOR', 'social:draft')).toBe(true);
+    expect(roleHasPermission('CREATOR', 'social:publish')).toBe(false);
+    expect(roleHasPermission('CREATOR', 'social:approve')).toBe(false);
+    expect(roleHasPermission('APPROVER', 'social:approve')).toBe(true);
+    expect(roleHasPermission('ORG_OWNER', 'billing:manage')).toBe(true);
+    expect(roleHasPermission('ANALYST_READONLY', 'social:draft')).toBe(false);
+  });
+
+  it('captures unknown legacy lead fields into customFields and scores budget/email/phone', () => {
+    const parsed = LegacyLeadCreateSchema.parse({
+      contact: 'Aarav',
+      email: 'a@brand.co.uk',
+      phone: '+447700900123',
+      budget: '$100,000',
+      extraQuizField: 'enterprise',
+    });
+    expect(parsed.customFields).toEqual({ extraQuizField: 'enterprise' });
+    expect(parsed.submittedAt).toBeTruthy();
+    expect(computeLegacyLeadScore(parsed)).toBeGreaterThanOrEqual(40);
+    expect(Object.keys(INDUSTRY_PACKS)).toHaveLength(8);
+  });
+
+  it('computes exact legacy lead scores across all scoring tiers', () => {
+    const now = new Date('2027-01-10T12:00:00Z');
+    const maxScore = computeLegacyLeadScore(
+      {
+        systemInterest: 'Full Brand Control System',
+        budget: '$500,000+',
+        responseStatus: 'Responded',
+        source: 'referral',
+        submittedAt: '2027-01-10T10:00:00Z',
+      },
+      now
+    );
+    expect(maxScore).toBe(100);
+
+    const oldLowScore = computeLegacyLeadScore(
+      {
+        systemInterest: 'Unknown',
+        budget: 'Under $10k',
+        responseStatus: 'Pending',
+        source: 'cold',
+        submittedAt: '2026-12-01T10:00:00Z',
+      },
+      now
+    );
+    expect(oldLowScore).toBe(15); // 5 (interest) + 5 (budget) + 0 (response) + 5 (source) + 0 (recency)
+  });
+
+  it('validates legacy chatbot, chat-event, chat-proxy, and submission schemas', () => {
+    const bot = LegacyChatbotLeadSchema.parse({
+      contact: 'Maya',
+      brandName: 'Maya Botanics',
+      email: 'maya@botanics.in',
+      stage: 'scaling',
+      challenge: 'ROAS drop',
+      transcript: [{ role: 'user', content: 'Need help' }],
+    });
+    expect(bot.source).toBe('website-chatbot');
+    expect(bot.company).toBe('Maya Botanics');
+
+    expect(LegacyChatEventSchema.parse({ opened: true, exchanges: 3, leadCreated: false })).toMatchObject({
+      opened: true,
+      exchanges: 3,
+      leadCreated: false,
+    });
+
+    expect(
+      LegacyChatProxySchema.parse({ messages: [{ role: 'user', content: 'Hello IntelliviaAI' }] }).messages
+    ).toHaveLength(1);
+
+    expect(
+      LegacySubmissionSchema.parse({ formId: 'form-1', answers: { budget: '$250k' } }).answers
+    ).toEqual({ budget: '$250k' });
+  });
+
+  it('substitutes all 17 template variables without hardcoding localhost:5173', () => {
+    const template =
+      'Hi {{first_name}} ({{full_name}}, {{email}}) at {{brand_name}} in {{market}} for {{service_interest}} ({{budget_range}}) [{{lead_id}}]. Intake: {{intake_form_link}} Onboarding: {{onboarding_form_link}} Session: {{session_date}} {{session_time}} {{session_duration}} {{session_link}} From: {{sender_name}} <{{sender_email}}> Site: {{intellivia_url}}';
+
+    const rendered = substituteTemplateVariables(template, {
+      fullName: 'Priya Nair',
+      email: 'priya@studio.in',
+      brandName: 'Nair Studio',
+      market: 'IN',
+      serviceInterest: 'Brand Identity System',
+      budgetRange: '₹5,00,000',
+      leadId: 'L-101',
+      intakeToken: 'tok-intake',
+      onboardingToken: 'tok-onboard',
+      sessionDate: '2027-02-01',
+      sessionTime: '15:00 IST',
+      sessionDuration: '45 mins',
+      sessionLink: 'https://cal.com/intellivia/priya',
+      senderName: 'Rohan',
+      senderEmail: 'rohan@intelliviaai.com',
+    });
+
+    expect(rendered).not.toContain('localhost');
+    expect(rendered).toContain('Hi Priya (Priya Nair, priya@studio.in)');
+    expect(rendered).toContain('https://app.intelliviaai.com/intake/tok-intake');
+    expect(rendered).toContain('https://app.intelliviaai.com/onboarding/tok-onboard');
+    expect(rendered).toContain('https://intelliviaai.com');
+  });
+
+  it('exposes truthful 10-state publication lifecycle and SaaS domain schemas', () => {
+    expect(PUBLICATION_STATES).toHaveLength(10);
+    expect(VALID_PUBLICATION_TRANSITIONS.DRAFT).not.toContain('PUBLISHED');
+    expect(VALID_PUBLICATION_TRANSITIONS.PUBLISHED).toEqual([]);
+    expect(VALID_PUBLICATION_TRANSITIONS.DISPATCHING).toContain('DELIVERY_UNKNOWN');
+    expect(VALID_PUBLICATION_TRANSITIONS.DISPATCHING).toContain('PARTIAL');
+
+    const brand = BrandKitInputSchema.parse({
+      brandName: 'Acme Clinic',
+      primaryColor: '#0F172A',
+      tone: 'clinical',
+      currency: 'GBP',
+      industryPackId: 'healthcare_clinic',
+    });
+    expect(brand.currency).toBe('GBP');
+
+    const subject = MarketingSubjectInputSchema.parse({
+      subjectType: 'profession_consultation',
+      title: 'Skin Assessment',
+      pricing: { amount: 120, currency: 'GBP', billingPeriod: 'one_time' },
+      complianceFacts: ['GMC registered doctor'],
+    });
+    expect(subject.subjectType).toBe('profession_consultation');
+
+    const post = SocialPostCreateSchema.parse({
+      caption: 'Book your autumn checkup.',
+      targets: [{ provider: 'meta_ig', integrationId: 'int-1' }],
+    });
+    expect(post.targets).toHaveLength(1);
+
+    const credit = CreditReservationInputSchema.parse({
+      organizationId: 'org-1',
+      workspaceId: 'ws-1',
+      idempotencyKey: 'idem-1',
+      amount: 10,
+      category: 'ai_copy',
+    });
+    expect(credit.amount).toBe(10);
+
+    const checkout = CheckoutSessionInputSchema.parse({
+      organizationId: 'org-1',
+      country: 'IN',
+      planCode: 'growth_monthly',
+    });
+    expect(checkout.country).toBe('IN');
+
+    expect(RegisterSchema.parse({ email: 'a@b.com', password: 'password123', name: 'A', country: 'GB' }).country).toBe('GB');
+    expect(LoginSchema.parse({ email: 'a@b.com', password: 'password123' }).email).toBe('a@b.com');
+  });
+});
