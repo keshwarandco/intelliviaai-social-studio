@@ -1,6 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "jsx": "preserve",
     "noEmit": true
   },
   "include": ["src/**/*.ts", "src/**/*.tsx"]

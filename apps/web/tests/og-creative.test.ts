@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  FORMAT_DIMENSIONS,
-  GET,
-  parseCreativeOgParams,
-  runtime,
-} from '../src/app/api/og/creative/route.js';
+import { FORMAT_DIMENSIONS, parseCreativeOgParams } from '../src/lib/og-creative.js';
+import { GET, runtime } from '../src/app/api/og/creative/route.js';
 
 describe('@vercel/og creative edge route', () => {
   it('declares edge runtime and supports all 4 social aspect ratios', () => {

@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "IntelliviaAI Studio",
+    "slug": "intelliviaai-studio",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "intelliviaai",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.intelliviaai.studio"
+    },
+    "android": {
+      "package": "com.intelliviaai.studio"
+    },
+    "extra": {
+      "apiBaseUrl": "https://api.intelliviaai.com",
+      "internalNotificationChannel": "expo_push",
+      "outboundCustomerWebPushChannel": "web_push",
+      "phase": "phase1-contract-skeleton"
+    }
+  }
+}

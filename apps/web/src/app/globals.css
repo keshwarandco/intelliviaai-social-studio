@@ -1,0 +1,18 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --surface-bg: #f8fafc;
+  --surface-card: #ffffff;
+  --surface-border: #e2e8f0;
+  --ink-primary: #0f172a;
+  --ink-muted: #475569;
+  --accent-primary: #0284c7;
+}
+
+body {
+  background-color: var(--surface-bg);
+  color: var(--ink-primary);
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+}
