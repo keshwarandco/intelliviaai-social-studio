@@ -1,0 +1,465 @@
+import { describe, it, expect, vi } from 'vitest';
+import {
+  executeSocialDispatchJob,
+  createRedisLeaseManager,
+} from '../src/queues/social-publish.worker.js';
+import { executeDirectMessageJob } from '../src/queues/omnichannel-dispatch.worker.js';
+import { OutboxPoller, type OutboxRecord, type OutboxStore } from '../src/poller/outbox-poller.js';
+import { MetaAdapter } from '../src/providers/meta.adapter.js';
+import { LinkedInAdapter } from '../src/providers/linkedin.adapter.js';
+import { GbpAdapter } from '../src/providers/gbp.adapter.js';
+import { YouTubeAdapter } from '../src/providers/youtube.adapter.js';
+import { XAdapter } from '../src/providers/x.adapter.js';
+import { WhatsAppCloudAdapter } from '../src/providers/whatsapp-cloud.adapter.js';
+import { EmailAdapter, buildInboundReplyToAddress } from '../src/providers/email.adapter.js';
+import { TwilioSmsAdapter } from '../src/providers/twilio-sms.adapter.js';
+import { DltSmsAdapter } from '../src/providers/dlt-sms.adapter.js';
+import { parseWorkerEnv, assertRedisNoEviction, BULLMQ_PREFIX } from '../src/index.js';
+
+describe('Truthful social publication & direct message execution', () => {
+  it('marks DELIVERY_UNKNOWN on network timeout and PARTIAL when Meta succeeds but IG fails', async () => {
+    const timeoutOutcome = await executeSocialDispatchJob(
+      {
+        postId: 'p1',
+        workspaceId: 'ws1',
+        targets: [{ provider: 'meta_fb', integrationId: 'i1' }],
+        leaseToken: 'lease-1',
+      },
+      {
+        meta_fb: {
+          publish: vi
+            .fn()
+            .mockRejectedValue(Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' })),
+        },
+      }
+    );
+    expect(timeoutOutcome.nextState).toBe('DELIVERY_UNKNOWN');
+    expect(timeoutOutcome.reconciliationRequired).toBe(true);
+
+    const partialOutcome = await executeSocialDispatchJob(
+      {
+        postId: 'p2',
+        workspaceId: 'ws1',
+        targets: [
+          { provider: 'meta_fb', integrationId: 'i1' },
+          { provider: 'meta_ig', integrationId: 'i2' },
+        ],
+        leaseToken: 'lease-2',
+      },
+      {
+        meta_fb: { publish: vi.fn().mockResolvedValue({ externalPostId: 'fb_999' }) },
+        meta_ig: { publish: vi.fn().mockRejectedValue(new Error('IG container error')) },
+      }
+    );
+    expect(partialOutcome.nextState).toBe('PARTIAL');
+    expect(partialOutcome.targetResults[0].externalPostId).toBe('fb_999');
+    expect(partialOutcome.targetResults[1].status).toBe('FAILED');
+    expect(partialOutcome.targetResults[1].externalPostId).toBeUndefined();
+  });
+
+  it('detects ECONNABORTED, UND_ERR_CONNECT_TIMEOUT, and 502/503/504 as DELIVERY_UNKNOWN and rejects empty externalPostId', async () => {
+    for (const err of [
+      Object.assign(new Error('socket aborted'), { code: 'ECONNABORTED' }),
+      Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+      Object.assign(new Error('Bad Gateway'), { statusCode: 502 }),
+      Object.assign(new Error('Service Unavailable'), { status: 503 }),
+      Object.assign(new Error('Gateway Timeout'), { status: 504 }),
+    ]) {
+      const outcome = await executeSocialDispatchJob(
+        {
+          postId: 'p-net',
+          workspaceId: 'ws1',
+          targets: [{ provider: 'x_twitter', integrationId: 'i-x' }],
+          leaseToken: 'lease-net',
+        },
+        {
+          x_twitter: { publish: vi.fn().mockRejectedValue(err) },
+        }
+      );
+      expect(outcome.nextState).toBe('DELIVERY_UNKNOWN');
+      expect(outcome.reconciliationRequired).toBe(true);
+    }
+
+    const emptyIdOutcome = await executeSocialDispatchJob(
+      {
+        postId: 'p-empty',
+        workspaceId: 'ws1',
+        targets: [{ provider: 'linkedin', integrationId: 'i-li' }],
+        leaseToken: 'lease-empty',
+      },
+      {
+        linkedin: { publish: vi.fn().mockResolvedValue({ externalPostId: '   ' }) },
+      }
+    );
+    expect(emptyIdOutcome.nextState).toBe('FAILED');
+    expect(emptyIdOutcome.targetResults[0].status).toBe('FAILED');
+
+    const publishedOutcome = await executeSocialDispatchJob(
+      {
+        postId: 'p-ok',
+        workspaceId: 'ws1',
+        targets: [{ provider: 'linkedin', integrationId: 'i-li' }],
+        leaseToken: 'lease-ok',
+      },
+      {
+        linkedin: { publish: vi.fn().mockResolvedValue({ externalPostId: 'urn:li:share:123' }) },
+      }
+    );
+    expect(publishedOutcome.nextState).toBe('PUBLISHED');
+    expect(publishedOutcome.targetResults[0].externalPostId).toBe('urn:li:share:123');
+  });
+
+  it('enforces Redis lease lock NX PX and guarded token-matched release in finally', async () => {
+    const store = new Map<string, string>();
+    const redisMock = {
+      set: vi.fn(async (key: string, val: string, _px: string, _ttl: number, _nx: string) => {
+        if (store.has(key)) return null;
+        store.set(key, val);
+        return 'OK';
+      }),
+      eval: vi.fn(async (_script: string, _numKeys: number, key: string, token: string) => {
+        if (store.get(key) === token) {
+          store.delete(key);
+          return 1;
+        }
+        return 0;
+      }),
+    };
+
+    const leaseRepo = createRedisLeaseManager(redisMock, 30_000);
+    // Simulate another worker holding the lock
+    store.set('intellivia:lease:post:p-locked', 'other-worker-token');
+    await expect(
+      executeSocialDispatchJob(
+        {
+          postId: 'p-locked',
+          workspaceId: 'ws1',
+          targets: [{ provider: 'meta_fb', integrationId: 'i1' }],
+          leaseToken: 'my-token',
+        },
+        { meta_fb: { publish: vi.fn() } },
+        leaseRepo
+      )
+    ).rejects.toThrow(/lease/i);
+    // Must not delete other worker's lock
+    expect(store.get('intellivia:lease:post:p-locked')).toBe('other-worker-token');
+
+    // Now test clean acquisition + release on failure
+    store.clear();
+    const markDispatching = vi.fn();
+    const saveOutcome = vi.fn();
+    const outcome = await executeSocialDispatchJob(
+      {
+        postId: 'p-free',
+        workspaceId: 'ws1',
+        targets: [{ provider: 'meta_fb', integrationId: 'i1' }],
+        leaseToken: 'my-token',
+      },
+      { meta_fb: { publish: vi.fn().mockRejectedValue(new Error('API error 400')) } },
+      { ...leaseRepo, markDispatching, saveOutcome }
+    );
+    expect(outcome.nextState).toBe('FAILED');
+    expect(markDispatching).toHaveBeenCalledWith('ws1', 'p-free', 'my-token');
+    expect(saveOutcome).toHaveBeenCalledTimes(1);
+    expect(store.has('intellivia:lease:post:p-free')).toBe(false);
+  });
+
+  it('records real FAILED DeliveryReceipt without simulated_success when SMS provider errors', async () => {
+    const receipt = await executeDirectMessageJob(
+      {
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        channel: 'sms',
+        contactId: 'c1',
+        dltTemplateId: '110799',
+      },
+      {
+        preflight: () => ({ allowed: true }),
+        send: vi.fn().mockRejectedValue(new Error('Twilio 21610 unsubscribed')),
+        refundCredit: vi.fn(),
+      }
+    );
+    expect(receipt.status).toBe('FAILED');
+    expect(receipt.errorMessage).toContain('Twilio 21610');
+  });
+
+  it('supports both executeDirectMessageJob overloads and refunds cleanly on preflight block/deferral', async () => {
+    const refundReservation = vi.fn().mockResolvedValue(undefined);
+    const settleReservation = vi.fn().mockResolvedValue(undefined);
+    const sendBlocked = vi.fn();
+
+    // 4-arg overload: (jobData, preflight, creditLedger, sender)
+    const deferred = await executeDirectMessageJob(
+      {
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        channel: 'sms',
+        contactId: 'c2',
+        idempotencyKey: 'msg-key-1',
+      },
+      () => ({
+        allowed: false,
+        code: 'QUIET_HOURS_DEFERRED',
+        reason: 'Quiet hours active',
+        deferUntilUtc: new Date('2027-01-02T03:30:00.000Z'),
+      }),
+      { refundReservation, settleReservation },
+      sendBlocked
+    );
+
+    expect(deferred.status).toBe('DEFERRED');
+    expect(deferred.deferUntilUtc?.toISOString()).toBe('2027-01-02T03:30:00.000Z');
+    expect(sendBlocked).not.toHaveBeenCalled();
+    expect(refundReservation).toHaveBeenCalledTimes(1);
+    expect(settleReservation).not.toHaveBeenCalled();
+
+    // 4-arg overload on success
+    const sent = await executeDirectMessageJob(
+      {
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        channel: 'email',
+        contactId: 'c3',
+        idempotencyKey: 'msg-key-2',
+      },
+      () => ({ allowed: true }),
+      { refundReservation, settleReservation },
+      vi.fn().mockResolvedValue({ externalMessageId: 're_abc123', provider: 'resend_email' })
+    );
+    expect(sent.status).toBe('SENT');
+    expect(sent.externalMessageId).toBe('re_abc123');
+    expect(settleReservation).toHaveBeenCalledWith('msg-key-2', 'org1');
+  });
+});
+
+describe('OutboxPoller, 9 provider adapters, and Lightsail boot guard', () => {
+  it('polls due pending outbox events, routes to BullMQ queues, and handles bounded retry backoff', async () => {
+    const now = new Date('2027-01-01T12:00:00Z');
+    const records: OutboxRecord[] = [
+      {
+        id: 'evt-1',
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        eventType: 'social.post.scheduled',
+        aggregateType: 'SocialPost',
+        aggregateId: 'post-1',
+        idempotencyKey: 'social:post:post-1',
+        payload: { postId: 'post-1', workspaceId: 'ws1', targets: [] },
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: new Date('2027-01-01T11:59:00Z'),
+      },
+      {
+        id: 'evt-2',
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        eventType: 'messaging.dispatch.requested',
+        aggregateType: 'DeliveryReceipt',
+        aggregateId: 'rcpt-1',
+        idempotencyKey: 'msg:rcpt-1',
+        payload: { workspaceId: 'ws1', organizationId: 'org1', channel: 'email', contactId: 'c1' },
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: new Date('2027-01-01T12:05:00Z'), // future, not due yet
+      },
+      {
+        id: 'evt-3',
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        eventType: 'messaging.dispatch.requested',
+        aggregateType: 'DeliveryReceipt',
+        aggregateId: 'rcpt-2',
+        idempotencyKey: 'msg:rcpt-2',
+        payload: { workspaceId: 'ws1', organizationId: 'org1', channel: 'sms', contactId: 'c2' },
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: new Date('2027-01-01T11:58:00Z'),
+      },
+    ];
+
+    const store: OutboxStore = {
+      async findDuePending(currentTime, limit) {
+        return records
+          .filter((r) => r.status === 'pending' && (!r.nextAttemptAt || r.nextAttemptAt <= currentTime))
+          .slice(0, limit);
+      },
+      async markDispatched(id, workspaceId, dispatchedAt) {
+        const rec = records.find((r) => r.id === id && r.workspaceId === workspaceId);
+        if (rec) {
+          rec.status = 'dispatched';
+          rec.dispatchedAt = dispatchedAt;
+        }
+      },
+      async markRetryOrFailed(id, workspaceId, update) {
+        const rec = records.find((r) => r.id === id && r.workspaceId === workspaceId);
+        if (rec) {
+          rec.attempts = update.attempts;
+          rec.status = update.status;
+          rec.lastError = update.lastError;
+          rec.nextAttemptAt = update.nextAttemptAt;
+        }
+      },
+    };
+
+    const socialQueueAdd = vi.fn().mockResolvedValue({ id: 'j1' });
+    const msgQueueAdd = vi.fn().mockRejectedValueOnce(new Error('Redis queue full'));
+
+    const poller = new OutboxPoller({
+      store,
+      queues: {
+        'social-publish': { add: socialQueueAdd },
+        'omnichannel-dispatch': { add: msgQueueAdd },
+      },
+      maxAttempts: 3,
+      now: () => now,
+    });
+
+    const summary = await poller.pollOnce();
+    expect(summary.dispatched).toBe(1);
+    expect(summary.retried).toBe(1);
+    expect(socialQueueAdd).toHaveBeenCalledTimes(1);
+    expect(records[0].status).toBe('dispatched');
+    expect(records[1].status).toBe('pending'); // future event untouched
+    expect(records[2].attempts).toBe(1);
+    expect(records[2].status).toBe('pending'); // scheduled for retry
+    expect(records[2].nextAttemptAt!.getTime()).toBeGreaterThan(now.getTime());
+  });
+
+  it('implements all 9 fetch-based provider adapters with truthful external IDs and compliance headers', async () => {
+    const okFetch = (body: unknown, headers: Record<string, string> = {}) =>
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers(headers),
+        json: async () => body,
+        text: async () => JSON.stringify(body),
+      } as unknown as Response);
+
+    const metaFb = await new MetaAdapter({
+      fetchImpl: okFetch({ id: 'fb_post_1' }),
+    }).publish({
+      provider: 'meta_fb',
+      caption: 'Hello FB',
+      credentials: { accessToken: 'tok', pageId: 'pg1' },
+    });
+    expect(metaFb.externalPostId).toBe('fb_post_1');
+
+    const li = await new LinkedInAdapter({
+      fetchImpl: okFetch({}, { 'x-restli-id': 'urn:li:share:42' }),
+    }).publish({
+      caption: 'Hello LI',
+      credentials: { accessToken: 'tok', authorUrn: 'urn:li:organization:1' },
+    });
+    expect(li.externalPostId).toBe('urn:li:share:42');
+
+    const gbp = await new GbpAdapter({
+      fetchImpl: okFetch({ name: 'accounts/1/locations/2/localPosts/3' }),
+    }).publish({
+      caption: 'Hello GBP',
+      credentials: { accessToken: 'tok', locationName: 'accounts/1/locations/2' },
+    });
+    expect(gbp.externalPostId).toBe('accounts/1/locations/2/localPosts/3');
+
+    const yt = await new YouTubeAdapter({
+      fetchImpl: okFetch({ id: 'yt_vid_9' }),
+    }).publish({
+      title: 'My Video',
+      caption: 'Desc',
+      credentials: { accessToken: 'tok' },
+    });
+    expect(yt.externalPostId).toBe('yt_vid_9');
+
+    const x = await new XAdapter({
+      fetchImpl: okFetch({ data: { id: 'tweet_777' } }),
+    }).publish({
+      caption: 'Hello X',
+      credentials: { accessToken: 'tok' },
+    });
+    expect(x.externalPostId).toBe('tweet_777');
+
+    const wa = await new WhatsAppCloudAdapter({
+      fetchImpl: okFetch({ messages: [{ id: 'wamid.123' }] }),
+    }).send({
+      to: '+447700900123',
+      body: 'Hi there',
+      credentials: { accessToken: 'tok', phoneNumberId: 'pn_1' },
+    });
+    expect(wa.externalMessageId).toBe('wamid.123');
+
+    const emailFetch = okFetch({ id: 're_msg_1' });
+    const emailRes = await new EmailAdapter({ fetchImpl: emailFetch }).send({
+      to: 'customer@example.com',
+      from: 'hello@intelliviaai.com',
+      subject: 'Welcome',
+      body: '<p>Hello</p>',
+      replyToToken: 'tok_abc',
+      credentials: { apiKey: 're_key' },
+    });
+    expect(emailRes.externalMessageId).toBe('re_msg_1');
+    expect(buildInboundReplyToAddress('tok_abc')).toBe('reply+tok_abc@inbound.intelliviaai.com');
+    const emailReqInit = emailFetch.mock.calls[0][1] as RequestInit;
+    expect(String(emailReqInit.body)).toContain('reply+tok_abc@inbound.intelliviaai.com');
+
+    const twilioFetch = okFetch({ sid: 'SM_123' });
+    const twilioRes = await new TwilioSmsAdapter({ fetchImpl: twilioFetch }).send({
+      to: '+14155550100',
+      country: 'US',
+      body: 'Promo',
+      credentials: { accountSid: 'AC123', authToken: 'sec', messagingServiceSid: 'MG123' },
+    });
+    expect(twilioRes.externalMessageId).toBe('SM_123');
+
+    const dltAdapter = new DltSmsAdapter({ fetchImpl: okFetch({ request_id: 'dlt_999' }) });
+    await expect(
+      dltAdapter.send({
+        to: '+919876543210',
+        body: 'OTP is 1234',
+        dltEntityId: '',
+        senderHeader: 'INTLVA',
+        dltTemplateId: '110799',
+        credentials: { apiKey: 'k1' },
+      })
+    ).rejects.toThrow(/dltEntityId/i);
+
+    const dltOk = await dltAdapter.send({
+      to: '+919876543210',
+      body: 'OTP is 1234',
+      dltEntityId: '17011234',
+      senderHeader: 'INTLVA',
+      dltTemplateId: '110799',
+      credentials: { apiKey: 'k1' },
+    });
+    expect(dltOk.externalMessageId).toBe('dlt_999');
+  });
+
+  it('enforces Lightsail shared concurrency <= 2, Redis noeviction, and BullMQ prefix intellivia', async () => {
+    expect(BULLMQ_PREFIX).toBe('intellivia');
+
+    expect(() =>
+      parseWorkerEnv({
+        DEPLOYMENT_MODE: 'shared',
+        WORKER_CONCURRENCY: '4',
+        REDIS_URL: 'redis://127.0.0.1:6379',
+      })
+    ).toThrow(/concurrency/i);
+
+    const validEnv = parseWorkerEnv({
+      DEPLOYMENT_MODE: 'shared',
+      WORKER_CONCURRENCY: '2',
+      REDIS_URL: 'redis://127.0.0.1:6379',
+    });
+    expect(validEnv.WORKER_CONCURRENCY).toBe(2);
+
+    await expect(
+      assertRedisNoEviction({
+        config: async () => ['maxmemory-policy', 'allkeys-lru'],
+      })
+    ).rejects.toThrow(/noeviction/i);
+
+    await expect(
+      assertRedisNoEviction({
+        config: async () => ['maxmemory-policy', 'noeviction'],
+      })
+    ).resolves.toBeUndefined();
+  });
+});
