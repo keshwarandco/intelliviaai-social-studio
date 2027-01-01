@@ -8,10 +8,13 @@ import {
 import {
   DEFAULT_MAX_STEPS_PER_RUN,
   JourneyEvaluationError,
+  assertSafePublicUrlWithDns,
   evaluateIfElseCondition,
   parseDelayMs,
   resolveNextEdge,
+  sanitizeWebhookHeaders,
   validatePublicWebhookUrl,
+  type DnsLookupFn,
   type JourneyEvaluationContact,
   type JourneyRunEvaluationResult,
   type JourneyStepExecutors,
@@ -20,9 +23,12 @@ import {
 export {
   DEFAULT_MAX_STEPS_PER_RUN,
   JourneyEvaluationError,
+  assertSafePublicUrlWithDns,
   evaluateIfElseCondition,
   resolveNextEdge,
+  sanitizeWebhookHeaders,
   validatePublicWebhookUrl,
+  type DnsLookupFn,
   type JourneyEvaluationContact,
   type JourneyRunEvaluationResult,
   type JourneyStepExecutors,
@@ -257,7 +263,7 @@ export async function evaluateJourneyRun(input: {
           channel,
           config: node.config,
           nodeId: node.id,
-          idempotencyKey: `journey:${input.enrollment.id}:${node.id}`,
+          idempotencyKey: `journey:${input.enrollment.id}:${node.id}:${stepsExecuted}`,
         });
         if (sendResult.status === 'DEFERRED' && sendResult.deferUntilUtc) {
           return { ...stepState, status: 'WAITING', nextRunAt: sendResult.deferUntilUtc };
@@ -272,7 +278,16 @@ export async function evaluateJourneyRun(input: {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const retryable = err instanceof JourneyEvaluationError ? err.retryable : true;
+        const statusCode =
+          err && typeof err === 'object' && 'statusCode' in err && typeof err.statusCode === 'number'
+            ? err.statusCode
+            : undefined;
+        const retryable =
+          statusCode !== undefined
+            ? statusCode >= 500
+            : err instanceof JourneyEvaluationError
+              ? err.retryable
+              : true;
         return failResult(stepState, 'SEND_MESSAGE_ERROR', message, retryable);
       }
     } else if (node.type === 'webhook') {

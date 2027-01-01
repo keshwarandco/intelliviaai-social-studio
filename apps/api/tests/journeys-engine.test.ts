@@ -4,8 +4,16 @@ import { buildApiApp } from '../src/app.js';
 import { JourneyEnrollmentModel } from '../src/models/journey-enrollment.model.js';
 import { JourneyModel } from '../src/models/journey.model.js';
 import { checkRecipientCompliance } from '../src/modules/compliance/preflight.service.js';
+import { CreditLedgerService } from '../src/modules/billing/credit-ledger.service.js';
+import { InMemoryAtomicCreditStore } from '../src/modules/billing/credit-ledger.store.js';
 import {
+  IntegrationsService,
+  type IntegrationStore,
+} from '../src/modules/integrations/integrations.service.js';
+import {
+  assertSafePublicUrlWithDns,
   evaluateJourneyRun,
+  sanitizeWebhookHeaders,
   validatePublicWebhookUrl,
   type JourneyEvaluationContact,
 } from '../src/modules/journeys/journeys.evaluator.js';
@@ -13,9 +21,11 @@ import {
   InMemoryJourneysStore,
   JourneysService,
 } from '../src/modules/journeys/journeys.service.js';
+import { MessagingError, type MessagingStore } from '../src/modules/messaging/messaging.store.js';
+import { createPhase3WorkerRuntimeDeps } from '../src/worker-phase3-runtime.js';
 import { signAccessToken, type WorkspaceMembershipRecord } from '../src/plugins/auth-guard.js';
 import { MissingTenantScopeError } from '../src/plugins/tenant-plugin.js';
-import { createCompositionTestDeps, TEST_JWT_SECRET } from './helpers/composition-deps.js';
+import { createCompositionTestDeps, TEST_JWT_SECRET, TEST_VAULT_KEY } from './helpers/composition-deps.js';
 
 async function buildJourneysTestApp() {
   const { deps, orgId, workspaceId, userId } = createCompositionTestDeps();
@@ -674,5 +684,260 @@ describe('Task 3: Visual Journey & Drip Automation Engine', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(ssrfRuntimeRes.status).toBe('FAILED');
     expect(ssrfRuntimeRes.errorCode).toBe('SSRF_BLOCKED_URL');
+  });
+
+  it('rotates SendMessage idempotencyKey after quiet-hours deferral, classifies 4xx vs 5xx MessagingError, applies DLT/physical-address fallback, and blocks DNS-resolved private IPs + restricted headers', async () => {
+    const seenKeys: string[] = [];
+    const sendSpy = vi.fn(async ({ idempotencyKey }: { idempotencyKey: string }) => {
+      seenKeys.push(idempotencyKey);
+      if (seenKeys.length === 1) {
+        return {
+          status: 'DEFERRED' as const,
+          deferUntilUtc: new Date('2027-01-02T04:00:00.000Z'),
+        };
+      }
+      return { status: 'QUEUED' as const };
+    });
+
+    const contact: JourneyEvaluationContact = {
+      id: 'c-rot',
+      country: 'GB',
+      timezone: 'Europe/London',
+      email: 'uk@example.com',
+      emailOptIn: true,
+    };
+    const journey = {
+      id: 'j-rot',
+      nodes: [{ id: 'msg', type: 'send_message' as const, config: { channel: 'email', body: 'Hello' } }],
+      edges: [],
+      exitGoals: ['converted' as const],
+    };
+
+    const run1 = await evaluateJourneyRun({
+      journey,
+      enrollment: {
+        id: 'enr-rot',
+        contactId: contact.id,
+        currentNodeId: 'msg',
+        stepsExecuted: 0,
+        visitedNodeIds: [],
+        context: {},
+      },
+      contact,
+      executors: {
+        checkCompliance: () => ({ allowed: true }),
+        sendMessage: sendSpy,
+        callWebhook: async () => undefined,
+        createTask: async () => undefined,
+      },
+    });
+    expect(run1.status).toBe('WAITING');
+
+    const run2 = await evaluateJourneyRun({
+      journey,
+      enrollment: {
+        id: 'enr-rot',
+        contactId: contact.id,
+        currentNodeId: 'msg',
+        stepsExecuted: run1.stepsExecuted,
+        visitedNodeIds: run1.visitedNodeIds,
+        context: run1.context,
+      },
+      contact,
+      executors: {
+        checkCompliance: () => ({ allowed: true }),
+        sendMessage: sendSpy,
+        callWebhook: async () => undefined,
+        createTask: async () => undefined,
+      },
+    });
+    expect(run2.status).toBe('COMPLETED');
+    expect(seenKeys).toHaveLength(2);
+    expect(seenKeys[0]).not.toBe(seenKeys[1]);
+
+    // 4xx vs 5xx MessagingError classification in createPhase3WorkerRuntimeDeps
+    const wsId = new mongoose.Types.ObjectId().toHexString();
+    const orgId = new mongoose.Types.ObjectId().toHexString();
+    const integrationStore: IntegrationStore = {
+      async listByWorkspace() {
+        return [];
+      },
+      async findById() {
+        return null;
+      },
+      async findByProvider() {
+        return [];
+      },
+      async create() {
+        throw new Error('unused');
+      },
+      async updateHealth() {
+        return null;
+      },
+      async deleteById() {
+        return false;
+      },
+    };
+    const integrationsService = new IntegrationsService({
+      vaultMasterKey: TEST_VAULT_KEY,
+      store: integrationStore,
+      getPlatformCredentials: (provider) => {
+        if (provider === 'smsgatewayhub_dlt') {
+          return { apiKey: 'dlt-key', senderHeader: 'INTLVA', dltEntityId: '110100000099' };
+        }
+        if (provider === 'resend_email') {
+          return { apiKey: 're_key', fromEmail: 'hi@example.com', physicalAddress: '123 Main St, NY' };
+        }
+        return null;
+      },
+    });
+    const messagingStore: MessagingStore = {
+      async findContact() {
+        return {
+          id: 'c-in-dlt',
+          country: 'IN',
+          timezone: 'Asia/Kolkata',
+          phone: '+919876543210',
+          smsOptIn: true,
+        };
+      },
+      async getWorkspaceComplianceConfig() {
+        return { country: 'IN', emailDkimVerified: true };
+      },
+      async findReceiptByIdempotencyKey() {
+        return null;
+      },
+      async createDeliveryReceipt() {
+        throw new MessagingError(402, 'Insufficient credits', 'INSUFFICIENT_CREDITS');
+      },
+      async updateReceipt() {
+        return null;
+      },
+    };
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response('{}', { status: 200 }));
+    const creditLedger = new CreditLedgerService(new InMemoryAtomicCreditStore({ [orgId]: 100 }));
+    const { journeysRepo } = createPhase3WorkerRuntimeDeps({
+      integrationsService,
+      messagingStore,
+      creditLedger,
+      fetchImpl: fetchMock,
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+
+    // Compliance check resolves dltEntityId from integration fallback
+    const complianceDecision = await journeysRepo.checkCompliance({
+      workspaceId: wsId,
+      contact: {
+        id: 'c-in-dlt',
+        country: 'IN',
+        timezone: 'Asia/Kolkata',
+        phone: '+919876543210',
+        smsOptIn: true,
+      },
+      channel: 'sms',
+      dltTemplateId: 'tmpl-1',
+      nowUtc: new Date('2027-01-02T05:00:00.000Z'),
+    });
+    expect(complianceDecision).toEqual({ allowed: true });
+
+    // 402 MessagingError => retryable: false
+    const err4xx = await journeysRepo.sendMessage({
+      workspaceId: wsId,
+      organizationId: orgId,
+      contact: {
+        id: 'c-in-dlt',
+        country: 'IN',
+        timezone: 'Asia/Kolkata',
+        phone: '+919876543210',
+        smsOptIn: true,
+      },
+      channel: 'sms',
+      config: { body: 'Hi', dltTemplateId: 'tmpl-1' },
+      nodeId: 'n-msg',
+      idempotencyKey: 'key-4xx',
+    });
+    expect(err4xx.status).toBe('FAILED');
+    expect(err4xx.retryable).toBe(false);
+
+    // 5xx MessagingError => retryable: true
+    const deps5xx = createPhase3WorkerRuntimeDeps({
+      integrationsService,
+      messagingStore: {
+        ...messagingStore,
+        async createDeliveryReceipt() {
+          throw new MessagingError(503, 'Upstream unavailable', 'UPSTREAM_503');
+        },
+      },
+      creditLedger,
+      fetchImpl: fetchMock,
+    });
+    const err5xx = await deps5xx.journeysRepo.sendMessage({
+      workspaceId: wsId,
+      organizationId: orgId,
+      contact: {
+        id: 'c-in-dlt',
+        country: 'IN',
+        timezone: 'Asia/Kolkata',
+        phone: '+919876543210',
+        smsOptIn: true,
+      },
+      channel: 'sms',
+      config: { body: 'Hi', dltTemplateId: 'tmpl-1' },
+      nodeId: 'n-msg',
+      idempotencyKey: 'key-5xx',
+    });
+    expect(err5xx.status).toBe('FAILED');
+    expect(err5xx.retryable).toBe(true);
+
+    // DNS-resolved private IP blocking across IPv4 & IPv6
+    for (const privateIp of [
+      '127.0.0.1',
+      '169.254.169.254',
+      '10.0.0.5',
+      '172.16.5.1',
+      '192.168.1.10',
+      '100.64.0.1',
+      '::1',
+      'fc00::1',
+      'fe80::1',
+      '::ffff:127.0.0.1',
+    ]) {
+      await expect(
+        assertSafePublicUrlWithDns('https://hooks.example.com/event', async () => [
+          { address: privateIp, family: privateIp.includes(':') ? 6 : 4 },
+        ])
+      ).rejects.toThrow(/non-public IP/i);
+    }
+
+    // Restricted header stripping
+    const cleanHeaders = sanitizeWebhookHeaders({
+      Host: 'evil.internal',
+      'Content-Length': '999',
+      Connection: 'keep-alive',
+      'Transfer-Encoding': 'chunked',
+      Cookie: 'session=abc',
+      'X-Forwarded-For': '127.0.0.1',
+      'X-Custom-Header': 'safe-value',
+    });
+    expect(cleanHeaders).toEqual({ 'X-Custom-Header': 'safe-value' });
+
+    await journeysRepo.callWebhook({
+      url: 'https://hooks.example.com/event',
+      method: 'POST',
+      headers: {
+        Host: 'evil.internal',
+        Cookie: 'secret=1',
+        'X-Forwarded-Host': '169.254.169.254',
+        'X-Signature': 'sig-123',
+      },
+      body: { ok: true },
+      timeoutMs: 5000,
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://hooks.example.com/event',
+      expect.objectContaining({
+        headers: { 'X-Signature': 'sig-123', 'content-type': 'application/json' },
+      })
+    );
   });
 });

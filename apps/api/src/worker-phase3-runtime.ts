@@ -1,38 +1,24 @@
+import { ZodError } from 'zod';
 import type { DirectChannel, JourneyEdgeInput, JourneyExitGoal, JourneyNodeInput, JourneyStatus } from '@intellivia/shared';
 import { ContactModel } from './models/contact.model.js';
 import { JourneyEnrollmentModel, type JourneyEnrollmentStatus } from './models/journey-enrollment.model.js';
 import { JourneyModel } from './models/journey.model.js';
 import { LegacyNotificationModel } from './models/legacy-records.model.js';
 import { enqueueOutboxEvent } from './models/outbox-event.model.js';
-import type { CreditLedgerService } from './modules/billing/credit-ledger.service.js';
+import { CreditLedgerError, type CreditLedgerService } from './modules/billing/credit-ledger.service.js';
 import { checkRecipientCompliance, type ComplianceDecision } from './modules/compliance/preflight.service.js';
-import type { IntegrationsService } from './modules/integrations/integrations.service.js';
+import { IntegrationError, type IntegrationsService } from './modules/integrations/integrations.service.js';
 import {
-  DEFAULT_MAX_STEPS_PER_RUN,
-  JourneyEvaluationError,
-  evaluateIfElseCondition,
-  evaluateJourneyRun,
-  resolveNextEdge,
-  validatePublicWebhookUrl,
+  assertSafePublicUrlWithDns,
+  sanitizeWebhookHeaders,
+  type DnsLookupFn,
   type JourneyEvaluationContact,
-  type JourneyRunEvaluationResult,
-  type JourneyStepExecutors,
 } from './modules/journeys/journeys.evaluator.js';
-import { MessagingService } from './modules/messaging/messaging.service.js';
-import type { MessagingStore } from './modules/messaging/messaging.store.js';
+import { MessagingService, resolveMessagingProvider } from './modules/messaging/messaging.service.js';
+import { MessagingError, type MessagingStore } from './modules/messaging/messaging.store.js';
 import { isValidObjectIdValue } from './plugins/tenant-plugin.js';
 
-export {
-  DEFAULT_MAX_STEPS_PER_RUN,
-  JourneyEvaluationError,
-  evaluateIfElseCondition,
-  evaluateJourneyRun,
-  resolveNextEdge,
-  validatePublicWebhookUrl,
-  type JourneyEvaluationContact,
-  type JourneyRunEvaluationResult,
-  type JourneyStepExecutors,
-};
+export * from './modules/journeys/journeys.evaluator.js';
 
 export interface WorkerJourneyRecord {
   id: string;
@@ -137,6 +123,7 @@ export function createPhase3WorkerRuntimeDeps(options: {
   messagingStore: MessagingStore;
   creditLedger: CreditLedgerService;
   fetchImpl?: typeof fetch;
+  dnsLookup?: DnsLookupFn;
 }): {
   journeysRepo: WorkerJourneysRepo;
 } {
@@ -212,66 +199,73 @@ export function createPhase3WorkerRuntimeDeps(options: {
     },
     async checkCompliance({ workspaceId, contact, channel, dltTemplateId, nowUtc }) {
       const wsConfig = await options.messagingStore.getWorkspaceComplianceConfig(workspaceId);
-      if (!wsConfig) {
-        return { allowed: false, code: 'WORKSPACE_NOT_FOUND', reason: 'Workspace not found' };
+      if (!wsConfig) return { allowed: false, code: 'WORKSPACE_NOT_FOUND', reason: 'Workspace not found' };
+      let effectiveWs = wsConfig;
+      const provider = resolveMessagingProvider(channel, contact.country);
+      const isDlt = provider === 'smsgatewayhub_dlt' || provider === 'msg91_dlt';
+      const needsDlt = isDlt && !wsConfig.dltEntityId?.trim();
+      const needsAddress = channel === 'email' && !wsConfig.physicalAddress?.trim();
+      if (needsDlt || needsAddress) {
+        const creds = await options.integrationsService.resolveProviderCredentials(workspaceId, provider).catch(() => null);
+        if (creds) {
+          effectiveWs = {
+            ...wsConfig,
+            ...(needsDlt && creds.secrets.dltEntityId?.trim() ? { dltEntityId: creds.secrets.dltEntityId.trim() } : {}),
+            ...(needsAddress && creds.secrets.physicalAddress?.trim() ? { physicalAddress: creds.secrets.physicalAddress.trim() } : {}),
+          };
+        }
       }
-      return checkRecipientCompliance({
-        workspace: wsConfig,
-        contact,
-        channel,
-        nowUtc,
-        dltTemplateId,
-      });
+      return checkRecipientCompliance({ workspace: effectiveWs, contact, channel, nowUtc, dltTemplateId });
     },
     async sendMessage({ workspaceId, organizationId, contact, channel, config, idempotencyKey }) {
       const body = typeof config.body === 'string' && config.body.trim() ? config.body : '';
       if (!body) {
-        return {
-          status: 'FAILED',
-          errorCode: 'MISSING_MESSAGE_BODY',
-          errorMessage: 'Journey send_message node requires a non-empty body',
-          retryable: false,
-        };
+        return { status: 'FAILED', errorCode: 'MISSING_MESSAGE_BODY', errorMessage: 'Journey send_message node requires a non-empty body', retryable: false };
       }
-      const result = await messagingService.sendDirectMessage({
-        workspaceId,
-        organizationId,
-        rawInput: {
-          contactId: contact.id,
-          channel,
-          ...(typeof config.provider === 'string' ? { provider: config.provider } : {}),
-          ...(typeof config.subject === 'string' ? { subject: config.subject } : {}),
-          body,
-          ...(typeof config.templateName === 'string' ? { templateName: config.templateName } : {}),
-          ...(typeof config.dltTemplateId === 'string'
-            ? { dltTemplateId: config.dltTemplateId }
-            : {}),
-          idempotencyKey,
-        },
-      });
+      let result;
+      try {
+        result = await messagingService.sendDirectMessage({
+          workspaceId,
+          organizationId,
+          rawInput: {
+            contactId: contact.id,
+            channel,
+            ...(typeof config.provider === 'string' ? { provider: config.provider } : {}),
+            ...(typeof config.subject === 'string' ? { subject: config.subject } : {}),
+            body,
+            ...(typeof config.templateName === 'string' ? { templateName: config.templateName } : {}),
+            ...(typeof config.dltTemplateId === 'string' ? { dltTemplateId: config.dltTemplateId } : {}),
+            idempotencyKey,
+          },
+        });
+      } catch (err) {
+        if (err instanceof MessagingError || err instanceof CreditLedgerError || err instanceof IntegrationError) {
+          return {
+            status: 'FAILED',
+            errorCode: 'code' in err && typeof err.code === 'string' ? err.code : 'MESSAGING_ERROR',
+            errorMessage: err.message,
+            retryable: err.statusCode >= 500,
+          };
+        }
+        if (err instanceof ZodError) {
+          return { status: 'FAILED', errorCode: 'VALIDATION_ERROR', errorMessage: err.message, retryable: false };
+        }
+        throw err;
+      }
       if (result.receipt.status === 'DEFERRED') {
-        return {
-          status: 'DEFERRED',
-          deferUntilUtc: result.decision.deferUntilUtc,
-          errorCode: result.decision.code,
-          errorMessage: result.decision.reason,
-        };
+        return { status: 'DEFERRED', deferUntilUtc: result.decision.deferUntilUtc, errorCode: result.decision.code, errorMessage: result.decision.reason };
       }
       if (result.receipt.status === 'FAILED') {
-        return {
-          status: 'FAILED',
-          errorCode: result.receipt.errorCode,
-          errorMessage: result.receipt.errorMessage,
-          retryable: false,
-        };
+        return { status: 'FAILED', errorCode: result.receipt.errorCode, errorMessage: result.receipt.errorMessage, retryable: false };
       }
       return { status: result.receipt.status === 'SENT' ? 'SENT' : 'QUEUED' };
     },
     async callWebhook({ url, method, headers, body, timeoutMs }) {
-      const parsed = validatePublicWebhookUrl(url);
+      const parsed = await assertSafePublicUrlWithDns(url, options.dnsLookup);
+      const safeHeaders = sanitizeWebhookHeaders(headers);
       const res = await fetchImpl(parsed.toString(), {
         method,
-        headers: { 'content-type': 'application/json', ...(headers ?? {}) },
+        headers: { ...safeHeaders, 'content-type': 'application/json' },
         body: JSON.stringify(body),
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),

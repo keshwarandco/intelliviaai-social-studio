@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { OutboxPoller, type OutboxRecord } from '../src/poller/outbox-poller.js';
 import {
+  createJourneyStepWorker,
   executeJourneyStepJob,
   JOURNEY_STEP_QUEUE,
   type JourneyStepDeps,
@@ -52,6 +53,8 @@ describe('Task 3: OutboxPoller + journey-step BullMQ worker', () => {
       }),
       expect.objectContaining({
         jobId: 'journey.step.due__enr-1__start__0',
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 5_000 },
       })
     );
     expect(markDispatched).toHaveBeenCalledTimes(1);
@@ -395,5 +398,178 @@ describe('Task 3: OutboxPoller + journey-step BullMQ worker', () => {
 
     expect(maxStepsRes.status).toBe('FAILED');
     expect(maxStepsRes.errorCode).toBe('MAX_STEPS_EXCEEDED');
+  });
+
+  it('keeps enrollment ACTIVE on intermediate retryable failure, resumes from currentNodeId on retry, marks FAILED when exhausted, and persists EXITED for non-ACTIVE journeys', async () => {
+    const saveEnrollmentState = vi.fn().mockResolvedValue(undefined);
+    const callWebhook = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Webhook HTTP 503'))
+      .mockResolvedValueOnce(undefined);
+    const createTask = vi.fn().mockResolvedValue(undefined);
+
+    const journey = {
+      id: 'j-retry',
+      workspaceId: 'ws-1',
+      status: 'ACTIVE' as const,
+      nodes: [
+        { id: 'n1', type: 'trigger' as const, config: {} },
+        {
+          id: 'wh',
+          type: 'webhook' as const,
+          config: { url: 'https://hooks.example.com/events' },
+        },
+        { id: 'n3', type: 'create_task' as const, config: { title: 'After webhook' } },
+      ],
+      edges: [
+        { source: 'n1', target: 'wh' },
+        { source: 'wh', target: 'n3' },
+      ],
+      exitGoals: ['converted' as const],
+    };
+
+    const enrollmentAttempt1 = {
+      id: 'enr-retry',
+      workspaceId: 'ws-1',
+      organizationId: 'org-1',
+      journeyId: 'j-retry',
+      contactId: 'c-1',
+      status: 'ACTIVE' as const,
+      currentNodeId: 'n1',
+      stepsExecuted: 0,
+      visitedNodeIds: [],
+      context: {},
+    };
+
+    const deps: JourneyStepDeps = {
+      loadJourney: vi.fn().mockResolvedValue(journey),
+      loadEnrollment: vi.fn().mockResolvedValue(enrollmentAttempt1),
+      loadContact: vi.fn().mockResolvedValue({
+        id: 'c-1',
+        country: 'GB',
+        timezone: 'Europe/London',
+      }),
+      checkCompliance: vi.fn().mockResolvedValue({ allowed: true }),
+      sendMessage: vi.fn(),
+      callWebhook,
+      createTask,
+      saveEnrollmentState,
+      scheduleNextStep: vi.fn(),
+    };
+
+    // Attempt 1 of 3: fails transiently at 'wh', must save status: 'ACTIVE' at currentNodeId: 'wh'
+    const attempt1Res = await executeJourneyStepJob(
+      {
+        workspaceId: 'ws-1',
+        organizationId: 'org-1',
+        journeyId: 'j-retry',
+        enrollmentId: 'enr-retry',
+        contactId: 'c-1',
+        nodeId: 'n1',
+      },
+      deps,
+      { attempt: 1, maxAttempts: 3 }
+    );
+
+    expect(attempt1Res.status).toBe('FAILED');
+    expect(attempt1Res.retryable).toBe(true);
+    expect(saveEnrollmentState).toHaveBeenLastCalledWith(
+      'ws-1',
+      'enr-retry',
+      expect.objectContaining({
+        status: 'ACTIVE',
+        currentNodeId: 'wh',
+        lastError: expect.stringContaining('503'),
+      })
+    );
+
+    // Attempt 2 of 3: enrollment now has currentNodeId: 'wh', while data.nodeId is still 'n1' -> must resume at 'wh', not restart at 'n1'
+    (deps.loadEnrollment as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      ...enrollmentAttempt1,
+      currentNodeId: 'wh',
+      stepsExecuted: 1,
+      visitedNodeIds: ['n1'],
+    });
+    const attempt2Res = await executeJourneyStepJob(
+      {
+        workspaceId: 'ws-1',
+        organizationId: 'org-1',
+        journeyId: 'j-retry',
+        enrollmentId: 'enr-retry',
+        contactId: 'c-1',
+        nodeId: 'n1',
+      },
+      deps,
+      { attempt: 2, maxAttempts: 3 }
+    );
+    expect(attempt2Res.status).toBe('COMPLETED');
+    expect(createTask).toHaveBeenCalledTimes(1);
+    expect(saveEnrollmentState).toHaveBeenLastCalledWith(
+      'ws-1',
+      'enr-retry',
+      expect.objectContaining({ status: 'COMPLETED' })
+    );
+
+    // Final attempt exhausted (attempt 3 of 3) must persist terminal FAILED
+    const exhaustedWebhook = vi.fn().mockRejectedValue(new Error('Webhook HTTP 502'));
+    await executeJourneyStepJob(
+      {
+        workspaceId: 'ws-1',
+        organizationId: 'org-1',
+        journeyId: 'j-retry',
+        enrollmentId: 'enr-retry',
+        contactId: 'c-1',
+        nodeId: 'wh',
+      },
+      {
+        ...deps,
+        loadEnrollment: vi.fn().mockResolvedValue({
+          ...enrollmentAttempt1,
+          currentNodeId: 'wh',
+          stepsExecuted: 1,
+          visitedNodeIds: ['n1'],
+        }),
+        callWebhook: exhaustedWebhook,
+      },
+      { attempt: 3, maxAttempts: 3 }
+    );
+    expect(saveEnrollmentState).toHaveBeenLastCalledWith(
+      'ws-1',
+      'enr-retry',
+      expect.objectContaining({ status: 'FAILED', lastError: expect.stringContaining('502') })
+    );
+
+    // Non-ACTIVE journey (PAUSED) must persist EXITED to store
+    await executeJourneyStepJob(
+      {
+        workspaceId: 'ws-1',
+        organizationId: 'org-1',
+        journeyId: 'j-retry',
+        enrollmentId: 'enr-retry',
+        contactId: 'c-1',
+      },
+      {
+        ...deps,
+        loadJourney: vi.fn().mockResolvedValue({ ...journey, status: 'PAUSED' }),
+        loadEnrollment: vi.fn().mockResolvedValue({
+          ...enrollmentAttempt1,
+          status: 'WAITING',
+          currentNodeId: 'wh',
+        }),
+      }
+    );
+    expect(saveEnrollmentState).toHaveBeenLastCalledWith(
+      'ws-1',
+      'enr-retry',
+      expect.objectContaining({
+        status: 'EXITED',
+        nextRunAt: null,
+        exitReason: 'Journey status is PAUSED',
+        exitedAt: expect.any(Date),
+      })
+    );
+
+    // Verify createJourneyStepWorker exports cleanly
+    expect(typeof createJourneyStepWorker).toBe('function');
   });
 });

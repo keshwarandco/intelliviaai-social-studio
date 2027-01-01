@@ -158,7 +158,16 @@ export async function bootWorkerRuntime(
     const adsDispatchQueue = new Queue(ADS_DISPATCH_QUEUE, { connection, prefix: bullPrefix });
     const adsSyncQueue = new Queue(ADS_SYNC_QUEUE, { connection, prefix: bullPrefix });
     const capiDispatchQueue = new Queue(CAPI_DISPATCH_QUEUE, { connection, prefix: bullPrefix });
-    const journeyStepQueue = new Queue(JOURNEY_STEP_QUEUE, { connection, prefix: bullPrefix });
+    const journeyStepQueue = new Queue(JOURNEY_STEP_QUEUE, {
+      connection,
+      prefix: bullPrefix,
+      defaultJobOptions: {
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 5_000 },
+        removeOnComplete: 100,
+        removeOnFail: 200,
+      },
+    });
 
     const leaseManager = createRedisLeaseManager(redis);
     const socialRepo: SocialPublishRepo = {

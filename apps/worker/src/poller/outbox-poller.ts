@@ -35,7 +35,13 @@ export interface BullQueueLike {
   add(
     name: string,
     data: Record<string, unknown>,
-    opts?: { jobId?: string; removeOnComplete?: boolean | number; removeOnFail?: boolean | number }
+    opts?: {
+      jobId?: string;
+      attempts?: number;
+      backoff?: { type: 'exponential' | 'fixed'; delay: number };
+      removeOnComplete?: boolean | number;
+      removeOnFail?: boolean | number;
+    }
   ): Promise<unknown>;
 }
 
@@ -155,6 +161,9 @@ export class OutboxPoller {
           },
           {
             jobId: sanitizeBullJobId(event.idempotencyKey),
+            ...(queueName === 'journey-step'
+              ? { attempts: 3, backoff: { type: 'exponential', delay: 5_000 } }
+              : {}),
             removeOnComplete: 100,
             removeOnFail: 200,
           }

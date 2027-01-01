@@ -125,9 +125,12 @@ export interface JourneyStepDeps {
  */
 export async function executeJourneyStepJob(
   data: JourneyStepJobData,
-  deps: JourneyStepDeps
+  deps: JourneyStepDeps,
+  executionMeta: { attempt?: number; maxAttempts?: number } = {}
 ): Promise<JourneyRunEvaluationResult> {
   const now = deps.now ? deps.now() : new Date();
+  const attempt = executionMeta.attempt ?? 1;
+  const maxAttempts = executionMeta.maxAttempts ?? 1;
   const [journey, enrollment] = await Promise.all([
     deps.loadJourney(data.workspaceId, data.journeyId),
     deps.loadEnrollment(data.workspaceId, data.enrollmentId),
@@ -146,18 +149,6 @@ export async function executeJourneyStepJob(
     };
   }
 
-  if (journey.status !== 'ACTIVE') {
-    return {
-      status: 'EXITED',
-      currentNodeId: enrollment.currentNodeId,
-      stepsExecuted: enrollment.stepsExecuted,
-      stepsInRun: 0,
-      visitedNodeIds: enrollment.visitedNodeIds,
-      context: enrollment.context,
-      exitReason: `Journey status is ${journey.status}`,
-    };
-  }
-
   if (
     enrollment.status === 'COMPLETED' ||
     enrollment.status === 'EXITED' ||
@@ -170,6 +161,30 @@ export async function executeJourneyStepJob(
       stepsInRun: 0,
       visitedNodeIds: enrollment.visitedNodeIds,
       context: enrollment.context,
+    };
+  }
+
+  if (journey.status !== 'ACTIVE') {
+    const exitReason = `Journey status is ${journey.status}`;
+    await deps.saveEnrollmentState(data.workspaceId, enrollment.id, {
+      status: 'EXITED',
+      currentNodeId: enrollment.currentNodeId ?? null,
+      nextRunAt: null,
+      stepsExecuted: enrollment.stepsExecuted,
+      visitedNodeIds: enrollment.visitedNodeIds,
+      context: enrollment.context,
+      exitReason,
+      exitedAt: now,
+      lastError: null,
+    });
+    return {
+      status: 'EXITED',
+      currentNodeId: enrollment.currentNodeId,
+      stepsExecuted: enrollment.stepsExecuted,
+      stepsInRun: 0,
+      visitedNodeIds: enrollment.visitedNodeIds,
+      context: enrollment.context,
+      exitReason,
     };
   }
 
@@ -201,7 +216,7 @@ export async function executeJourneyStepJob(
     journey,
     enrollment,
     contact,
-    startNodeId: data.nodeId ?? enrollment.currentNodeId,
+    startNodeId: enrollment.currentNodeId ?? data.nodeId,
     maxStepsPerRun: deps.maxStepsPerRun,
     now,
     executors: {
@@ -258,6 +273,22 @@ export async function executeJourneyStepJob(
     return result;
   }
 
+  if (result.status === 'FAILED' && result.retryable && attempt < maxAttempts) {
+    await deps.saveEnrollmentState(data.workspaceId, enrollment.id, {
+      status: 'ACTIVE',
+      currentNodeId: result.currentNodeId ?? enrollment.currentNodeId ?? null,
+      nextRunAt: null,
+      stepsExecuted: Math.max(enrollment.stepsExecuted, result.stepsExecuted - 1),
+      visitedNodeIds: result.visitedNodeIds.slice(
+        0,
+        Math.max(enrollment.visitedNodeIds.length, result.visitedNodeIds.length - 1)
+      ),
+      context: result.context,
+      lastError: result.lastError ?? 'Retryable journey step failure',
+    });
+    return result;
+  }
+
   await deps.saveEnrollmentState(data.workspaceId, enrollment.id, {
     status: result.status,
     currentNodeId: result.currentNodeId ?? null,
@@ -284,7 +315,9 @@ export function createJourneyStepWorker(options: {
   return new Worker<JourneyStepJobData, JourneyRunEvaluationResult>(
     JOURNEY_STEP_QUEUE,
     async (job: Job<JourneyStepJobData>) => {
-      const result = await executeJourneyStepJob(job.data, options.deps);
+      const attempt = (job.attemptsMade ?? 0) + 1;
+      const maxAttempts = job.opts?.attempts ?? 1;
+      const result = await executeJourneyStepJob(job.data, options.deps, { attempt, maxAttempts });
       if (result.status === 'FAILED' && result.retryable) {
         throw new Error(result.lastError ?? 'Retryable journey step failure');
       }

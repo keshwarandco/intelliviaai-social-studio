@@ -1,28 +1,30 @@
-import {
-  httpsPublicUrlSchema,
-  isPublicHostname,
-  type DirectChannel,
-  type JourneyEdgeInput,
-  type JourneyExitGoal,
-  type JourneyNodeInput,
-  type TargetCountry,
+import type {
+  DirectChannel,
+  JourneyEdgeInput,
+  JourneyExitGoal,
+  JourneyNodeInput,
+  TargetCountry,
 } from '@intellivia/shared';
 import type { ComplianceDecision } from '../compliance/preflight.service.js';
+import {
+  JourneyEvaluationError,
+  assertSafePublicUrlWithDns,
+  isPrivateOrReservedIp,
+  sanitizeWebhookHeaders,
+  validatePublicWebhookUrl,
+  type DnsLookupFn,
+} from './journeys.ssrf.js';
+
+export {
+  JourneyEvaluationError,
+  assertSafePublicUrlWithDns,
+  isPrivateOrReservedIp,
+  sanitizeWebhookHeaders,
+  validatePublicWebhookUrl,
+  type DnsLookupFn,
+};
 
 export const DEFAULT_MAX_STEPS_PER_RUN = 20;
-
-export class JourneyEvaluationError extends Error {
-  public readonly code: string;
-  public readonly retryable: boolean;
-
-  constructor(message: string, code: string, retryable = false) {
-    super(message);
-    this.name = 'JourneyEvaluationError';
-    this.code = code;
-    this.retryable = retryable;
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
-}
 
 export interface JourneyEvaluationContact {
   id: string;
@@ -91,38 +93,6 @@ export interface JourneyRunEvaluationResult {
   lastError?: string;
   errorCode?: string;
   retryable?: boolean;
-}
-
-/**
- * Validates outbound journey webhook URLs strictly using public HTTPS + DNS hostname checks
- * to block SSRF access to localhost, private networks, and cloud metadata IPs.
- */
-export function validatePublicWebhookUrl(rawUrl: unknown): URL {
-  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
-    throw new JourneyEvaluationError('Webhook URL is required', 'SSRF_BLOCKED_URL', false);
-  }
-  const parsedSchema = httpsPublicUrlSchema.safeParse(rawUrl);
-  if (!parsedSchema.success) {
-    throw new JourneyEvaluationError(
-      'Webhook URL rejected by SSRF guard: must be a public https URL',
-      'SSRF_BLOCKED_URL',
-      false
-    );
-  }
-  const parsed = new URL(parsedSchema.data);
-  if (
-    parsed.protocol !== 'https:' ||
-    parsed.username ||
-    parsed.password ||
-    !isPublicHostname(parsed.hostname)
-  ) {
-    throw new JourneyEvaluationError(
-      'Webhook URL rejected by SSRF guard: invalid or non-public host',
-      'SSRF_BLOCKED_URL',
-      false
-    );
-  }
-  return parsed;
 }
 
 export function parseDelayMs(config: Record<string, unknown>): number {
