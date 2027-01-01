@@ -220,4 +220,84 @@ describe('createMongoWorkerRuntimeDeps wiring', () => {
     await deps.disconnect();
     expect(disconnectSpy).toHaveBeenCalled();
   });
+
+  it('updates existing outbox DeliveryReceipt by receiptId instead of duplicating by event idempotencyKey', async () => {
+    const wsId = new mongoose.Types.ObjectId();
+    const orgId = new mongoose.Types.ObjectId();
+    const contactId = new mongoose.Types.ObjectId();
+    const receiptId = '507f1f77bcf86cd799439099';
+
+    vi.spyOn(mongoose, 'connect').mockResolvedValue(mongoose as never);
+    const receiptUpdateSpy = vi
+      .spyOn(DeliveryReceiptModel, 'findOneAndUpdate')
+      .mockResolvedValueOnce({ _id: receiptId, status: 'SENT' } as never)
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({ _id: new mongoose.Types.ObjectId(), status: 'FAILED' } as never);
+
+    const deps = await createMongoWorkerRuntimeDeps({
+      mongodbUri: 'mongodb+srv://user:pass@cluster.mongodb.net/intellivia_saas',
+      vaultMasterKey: TEST_VAULT_KEY,
+      rawEnv: {},
+    });
+
+    await deps.saveDeliveryReceipt({
+      receiptId,
+      workspaceId: wsId.toHexString(),
+      organizationId: orgId.toHexString(),
+      contactId: contactId.toHexString(),
+      channel: 'email',
+      provider: 'resend_email',
+      idempotencyKey: 'messaging.dispatch.requested:orig-key',
+      status: 'SENT',
+      externalMessageId: 're_outbox_1',
+      sentAt: new Date(),
+    });
+
+    expect(receiptUpdateSpy).toHaveBeenCalledTimes(1);
+    expect(receiptUpdateSpy).toHaveBeenNthCalledWith(
+      1,
+      { _id: receiptId, workspaceId: wsId.toHexString() },
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: 'SENT', externalMessageId: 're_outbox_1' }),
+        $unset: { errorCode: 1, errorMessage: 1, deferUntilUtc: 1 },
+      }),
+      { upsert: false, new: true }
+    );
+
+    // When receiptId lookup returns null, falls back to workspaceId + idempotencyKey upsert
+    await deps.saveDeliveryReceipt({
+      receiptId,
+      workspaceId: wsId.toHexString(),
+      organizationId: orgId.toHexString(),
+      contactId: contactId.toHexString(),
+      channel: 'email',
+      provider: 'resend_email',
+      idempotencyKey: 'messaging.dispatch.requested:fallback-key',
+      status: 'FAILED',
+      errorCode: 'SMTP_ERR',
+      errorMessage: 'Hard bounce',
+    });
+
+    expect(receiptUpdateSpy).toHaveBeenCalledTimes(3);
+    expect(receiptUpdateSpy).toHaveBeenNthCalledWith(
+      2,
+      { _id: receiptId, workspaceId: wsId.toHexString() },
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: 'FAILED', errorCode: 'SMTP_ERR' }),
+      }),
+      { upsert: false, new: true }
+    );
+    expect(receiptUpdateSpy).toHaveBeenNthCalledWith(
+      3,
+      { workspaceId: wsId.toHexString(), idempotencyKey: 'messaging.dispatch.requested:fallback-key' },
+      expect.objectContaining({
+        $set: expect.objectContaining({ status: 'FAILED', errorCode: 'SMTP_ERR' }),
+        $setOnInsert: expect.objectContaining({
+          workspaceId: wsId.toHexString(),
+          idempotencyKey: 'messaging.dispatch.requested:fallback-key',
+        }),
+      }),
+      { upsert: true, new: true }
+    );
+  });
 });

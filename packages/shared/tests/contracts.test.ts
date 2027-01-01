@@ -14,6 +14,17 @@ import {
   BrandKitInputSchema,
   MarketingSubjectInputSchema,
   SocialPostCreateSchema,
+  SOCIAL_PROVIDERS,
+  AD_PLATFORMS,
+  CAMPAIGN_OBJECTIVES,
+  AD_CAMPAIGN_STATUSES,
+  CONVERSION_SOURCES,
+  AdCampaignCreateSchema,
+  BoostPostSchema,
+  AdCampaignStatusPatchSchema,
+  ConversionEventCreateSchema,
+  RunwayVideoRequestSchema,
+  MultiRatioCreativeSchema,
   CreditReservationInputSchema,
   CheckoutSessionInputSchema,
   RegisterSchema,
@@ -372,5 +383,108 @@ describe('@intellivia/shared contracts', () => {
     expect(roleHasPermission('toString' as never, 'social:draft')).toBe(false);
     expect(roleHasPermission('__proto__' as never, 'social:draft')).toBe(false);
     expect(roleHasPermission('constructor' as never, 'social:draft')).toBe(false);
+  });
+
+  it('validates Phase 2 AdCampaignCreate, BoostPost, ConversionEvent, RunwayVideo, MultiRatio schemas + ads RBAC', () => {
+    expect(SOCIAL_PROVIDERS).toContain('tiktok');
+    expect(SOCIAL_PROVIDERS).toContain('pinterest');
+    expect(AD_PLATFORMS).toEqual(['meta_ads', 'google_ads', 'linkedin_ads', 'tiktok_ads']);
+    expect(CAMPAIGN_OBJECTIVES).toContain('LEAD_GENERATION');
+    expect(AD_CAMPAIGN_STATUSES).toEqual([
+      'DRAFT',
+      'LAUNCH_QUEUED',
+      'ACTIVE',
+      'PAUSED',
+      'AUTO_PAUSED_CPA',
+      'COMPLETED',
+      'FAILED',
+    ]);
+    expect(CONVERSION_SOURCES).toContain('checkout_payment');
+
+    expect(roleHasPermission('ORG_OWNER', 'ads:manage')).toBe(true);
+    expect(roleHasPermission('ORG_OWNER', 'ads:read')).toBe(true);
+    expect(roleHasPermission('WORKSPACE_ADMIN', 'ads:manage')).toBe(true);
+    expect(roleHasPermission('WORKSPACE_ADMIN', 'ads:read')).toBe(true);
+    expect(roleHasPermission('MARKETING_MANAGER', 'ads:manage')).toBe(true);
+    expect(roleHasPermission('MARKETING_MANAGER', 'ads:read')).toBe(true);
+    expect(roleHasPermission('CREATOR', 'ads:manage')).toBe(false);
+    expect(roleHasPermission('CREATOR', 'ads:read')).toBe(true);
+    expect(roleHasPermission('APPROVER', 'ads:manage')).toBe(false);
+    expect(roleHasPermission('APPROVER', 'ads:read')).toBe(true);
+    expect(roleHasPermission('ANALYST_READONLY', 'ads:manage')).toBe(false);
+    expect(roleHasPermission('ANALYST_READONLY', 'ads:read')).toBe(true);
+    expect(roleHasPermission('INBOX_AGENT', 'ads:read')).toBe(false);
+
+    const campaign = AdCampaignCreateSchema.parse({
+      platform: 'meta_ads',
+      name: 'Q2 UK Buyers',
+      objective: 'LEAD_GENERATION',
+      currency: 'GBP',
+      dailyBudgetMinor: 5000,
+      targetCountries: ['GB'],
+    });
+    expect(campaign.dailyBudgetMinor).toBe(5000);
+    expect(() =>
+      AdCampaignCreateSchema.parse({
+        platform: 'meta_ads',
+        name: 'Bad Budget',
+        objective: 'LEAD_GENERATION',
+        currency: 'GBP',
+        dailyBudgetMinor: -100,
+        targetCountries: ['GB'],
+      })
+    ).toThrow();
+
+    const boost = BoostPostSchema.parse({
+      socialPostId: 'post-123',
+      platform: 'meta_ads',
+      currency: 'USD',
+      dailyBudgetMinor: 2500,
+      targetCountries: ['US'],
+    });
+    expect(boost.objective).toBe('ENGAGEMENT');
+    expect(boost.durationDays).toBe(7);
+
+    expect(AdCampaignStatusPatchSchema.parse({ status: 'PAUSED' }).status).toBe('PAUSED');
+    expect(() => AdCampaignStatusPatchSchema.parse({ status: 'DRAFT' })).toThrow();
+
+    const conv = ConversionEventCreateSchema.parse({
+      idempotencyKey: 'conv-1',
+      source: 'checkout_payment',
+      eventName: 'Purchase',
+      valueMinor: 9900,
+      currency: 'GBP',
+      email: 'Buyer@Example.com',
+      phone: '+447700900123',
+      eventSourceUrl: 'https://go.intelliviaai.com/thanks',
+    });
+    expect(conv.eventName).toBe('Purchase');
+    expect(() =>
+      ConversionEventCreateSchema.parse({
+        idempotencyKey: 'conv-bad-url',
+        eventName: 'Lead',
+        eventSourceUrl: 'javascript:alert(1)',
+      })
+    ).toThrow();
+
+    const video = RunwayVideoRequestSchema.parse({
+      imageUrl: 'https://cdn.intelliviaai.com/hero.png',
+      prompt: 'Slow cinematic zoom across clinic lobby',
+      durationSec: 10,
+      ratio: '9:16',
+    });
+    expect(video.durationSec).toBe(10);
+    expect(() =>
+      RunwayVideoRequestSchema.parse({
+        imageUrl: 'ftp://bad.example.com/img.png',
+        prompt: 'Bad URL',
+      })
+    ).toThrow();
+
+    const creativePack = MultiRatioCreativeSchema.parse({
+      headline: 'Summer Skin Check',
+      subhead: 'Harley Street Clinic',
+    });
+    expect(creativePack.ratios).toEqual(['1:1', '4:5', '9:16', '16:9']);
   });
 });

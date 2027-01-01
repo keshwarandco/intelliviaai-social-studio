@@ -302,18 +302,30 @@ export async function createMongoWorkerRuntimeDeps(
   };
 
   const saveDeliveryReceipt = async (receipt: WorkerDeliveryReceiptRecord): Promise<void> => {
-    if (!isValidObjectIdValue(receipt.workspaceId) || !receipt.idempotencyKey.trim()) return;
-    const canUpsert = isValidObjectIdValue(receipt.organizationId);
+    if (!isValidObjectIdValue(receipt.workspaceId)) return;
     const setFields: Record<string, unknown> = { provider: receipt.provider, status: receipt.status };
     for (const k of ['externalMessageId', 'errorCode', 'dltTemplateId', 'replyToToken', 'deferUntilUtc', 'sentAt'] as const) {
       if (receipt[k] !== undefined) setFields[k] = receipt[k];
     }
     if (receipt.errorMessage !== undefined) setFields.errorMessage = receipt.errorMessage.slice(0, 2000);
+    const updatePayload = {
+      $set: setFields,
+      ...(receipt.status === 'SENT' ? { $unset: { errorCode: 1, errorMessage: 1, deferUntilUtc: 1 } } : {}),
+    };
+    if (isValidObjectIdValue(receipt.receiptId)) {
+      const updated = await DeliveryReceiptModel.findOneAndUpdate(
+        { _id: receipt.receiptId, workspaceId: receipt.workspaceId },
+        updatePayload,
+        { upsert: false, new: true }
+      );
+      if (updated) return;
+    }
+    if (!receipt.idempotencyKey.trim()) return;
+    const canUpsert = isValidObjectIdValue(receipt.organizationId);
     await DeliveryReceiptModel.findOneAndUpdate(
       { workspaceId: receipt.workspaceId, idempotencyKey: receipt.idempotencyKey },
       {
-        $set: setFields,
-        ...(receipt.status === 'SENT' ? { $unset: { errorCode: 1, errorMessage: 1, deferUntilUtc: 1 } } : {}),
+        ...updatePayload,
         ...(canUpsert && {
           $setOnInsert: {
             workspaceId: receipt.workspaceId,

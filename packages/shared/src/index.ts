@@ -7,6 +7,7 @@ export * from './schemas/auth.js';
 export * from './schemas/catalog.js';
 export * from './schemas/legacy-api.js';
 export * from './schemas/social.js';
+export * from './schemas/ads.js';
 export * from './schemas/billing.js';
 export * from './utils/lead-score.js';
 export * from './utils/variables.js';
