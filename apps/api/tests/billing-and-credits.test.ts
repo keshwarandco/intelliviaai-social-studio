@@ -333,20 +333,74 @@ describe('CreditLedger & BillingEvent Mongoose schemas and Mongo atomic store', 
       expect(res.status).toBe('reserved');
       expect(res.balanceAfter).toBe(20);
 
-      // Post-$inc updateOne failure on reserve MUST NOT refund or delete pending row
+      // (a) Transient attempt-1 finalize failure recovers on attempt 2 -> reserved cleanly
       orgUpdateSpy.mockClear();
       ledgerDeleteSpy.mockClear();
-      ledgerUpdateSpy.mockRejectedValueOnce(new Error('secondary update timeout'));
-      const finalizedDespiteErr = await service.reserveCredits({
+      ledgerUpdateSpy.mockClear();
+      ledgerUpdateSpy
+        .mockRejectedValueOnce(new Error('transient finalize timeout'))
+        .mockResolvedValueOnce({ acknowledged: true, modifiedCount: 1 } as never);
+      const recoveredReserve = await service.reserveCredits({
         organizationId: orgId,
         workspaceId: wsId,
-        idempotencyKey: 'mongo-job-post-inc',
+        idempotencyKey: 'mongo-job-retry-ok',
         amount: 10,
         category: 'ai_image',
       });
-      expect(finalizedDespiteErr.status).toBe('reserved');
-      expect(orgUpdateSpy).toHaveBeenCalledTimes(1); // no compensating +10 refund
+      expect(recoveredReserve.status).toBe('reserved');
+      expect(recoveredReserve.balanceAfter).toBe(20);
+      expect(ledgerUpdateSpy).toHaveBeenCalledTimes(2);
+      expect(orgUpdateSpy).toHaveBeenCalledTimes(1); // no compensating refund
       expect(ledgerDeleteSpy).not.toHaveBeenCalled();
+
+      // Subsequent settle/refund on finalized reservation succeeds cleanly
+      findOneAndUpdateLedgerSpy.mockReturnValueOnce({
+        lean: async () => ({
+          organizationId: new mongoose.Types.ObjectId(orgId),
+          idempotencyKey: 'mongo-job-retry-ok',
+          entryType: 'reservation',
+          amount: 10,
+          status: 'settled',
+        }),
+      } as unknown as ReturnType<typeof CreditLedgerModel.findOneAndUpdate>);
+      await expect(service.settleReservation('mongo-job-retry-ok', orgId)).resolves.toBeUndefined();
+
+      // (b) Exhausting all 3 finalize retries logs structured error and throws 503 RESERVATION_FINALIZE_FAILED
+      orgUpdateSpy.mockClear();
+      ledgerDeleteSpy.mockClear();
+      ledgerUpdateSpy.mockClear();
+      ledgerUpdateSpy
+        .mockRejectedValueOnce(new Error('mongo down 1'))
+        .mockRejectedValueOnce(new Error('mongo down 2'))
+        .mockRejectedValueOnce(new Error('mongo down 3'));
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      await expect(
+        service.reserveCredits({
+          organizationId: orgId,
+          workspaceId: wsId,
+          idempotencyKey: 'mongo-job-finalize-fail',
+          amount: 10,
+          category: 'ai_image',
+        })
+      ).rejects.toMatchObject({
+        name: 'CreditLedgerError',
+        statusCode: 503,
+        code: 'RESERVATION_FINALIZE_FAILED',
+        balanceUpdated: true,
+      });
+      expect(ledgerUpdateSpy).toHaveBeenCalledTimes(3);
+      expect(orgUpdateSpy).toHaveBeenCalledTimes(1); // never blindly refund debited credits
+      expect(ledgerDeleteSpy).not.toHaveBeenCalled(); // never delete pending lock row
+      expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+      const loggedPayload = JSON.parse(String(consoleErrorSpy.mock.calls[0][0]));
+      expect(loggedPayload).toMatchObject({
+        event: 'credit_reservation_finalize_failed',
+        organizationId: orgId,
+        idempotencyKey: 'mongo-job-finalize-fail',
+        amount: 10,
+        attempts: 3,
+      });
+      consoleErrorSpy.mockRestore();
 
       // Insufficient balance deletes pending row and throws 402
       orgUpdateSpy.mockReturnValueOnce({

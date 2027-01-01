@@ -14,6 +14,8 @@ import {
   type ReserveStoreInput,
 } from './credit-ledger.store.js';
 
+const FINALIZE_MAX_ATTEMPTS = 3;
+
 type MappableCreditLedgerDoc = Omit<CreditLedgerDoc, 'metadata'> & {
   metadata?: Map<string, string> | Record<string, string>;
 };
@@ -161,14 +163,40 @@ export class MongoAtomicCreditStore implements AtomicCreditStore {
       }
     }
 
-    // Finalize ledger status as reserved; never revert or delete after balanceUpdated === true.
-    try {
-      await CreditLedgerModel.updateOne(
-        { idempotencyKey: input.idempotencyKey, organizationId: input.organizationId, status: 'pending' },
-        { $set: { status: 'reserved', balanceAfter } }
+    // Bound-retry finalizing pending -> reserved; never return 'reserved' or revert debit if MongoDB update keeps failing.
+    let finalized = false;
+    let lastFinalizeErr: unknown;
+    for (let attempt = 1; attempt <= FINALIZE_MAX_ATTEMPTS; attempt++) {
+      try {
+        await CreditLedgerModel.updateOne(
+          { idempotencyKey: input.idempotencyKey, organizationId: input.organizationId, status: 'pending' },
+          { $set: { status: 'reserved', balanceAfter } }
+        );
+        finalized = true;
+        break;
+      } catch (err) {
+        lastFinalizeErr = err;
+      }
+    }
+
+    if (!finalized) {
+      console.error(
+        JSON.stringify({
+          event: 'credit_reservation_finalize_failed',
+          organizationId: input.organizationId,
+          idempotencyKey: input.idempotencyKey,
+          amount: input.amount,
+          balanceAfter,
+          attempts: FINALIZE_MAX_ATTEMPTS,
+          error: lastFinalizeErr instanceof Error ? lastFinalizeErr.message : String(lastFinalizeErr),
+        })
       );
-    } catch {
-      // Best-effort secondary update after committed debit; key stays locked so retries cannot double-spend.
+      throw new CreditLedgerError(
+        503,
+        'Credit debit committed but finalizing reservation status failed; reconcile before retrying',
+        'RESERVATION_FINALIZE_FAILED',
+        { balanceUpdated: true }
+      );
     }
 
     return {

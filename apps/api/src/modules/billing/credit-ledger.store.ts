@@ -22,12 +22,21 @@ export class InsufficientCreditsError extends Error {
 export class CreditLedgerError extends Error {
   public readonly statusCode: number;
   public readonly code?: string;
+  public readonly balanceUpdated?: boolean;
 
-  constructor(statusCode: number, message: string, code?: string) {
+  constructor(
+    statusCode: number,
+    message: string,
+    code?: string,
+    options?: { balanceUpdated?: boolean }
+  ) {
     super(message);
     this.name = 'CreditLedgerError';
     this.statusCode = statusCode;
     this.code = code;
+    if (options?.balanceUpdated !== undefined) {
+      this.balanceUpdated = options.balanceUpdated;
+    }
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
