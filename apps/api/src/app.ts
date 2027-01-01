@@ -1,0 +1,156 @@
+import Fastify, { type FastifyInstance } from 'fastify';
+import cookie from '@fastify/cookie';
+import {
+  configureAuthGuard,
+  type WorkspaceMembershipRecord,
+} from './plugins/auth-guard.js';
+import { registerCorsPlugin } from './plugins/cors.js';
+import { registerAuthRoutes } from './modules/auth/auth.routes.js';
+import type { AuthService } from './modules/auth/auth.service.js';
+import { registerIntegrationRoutes } from './modules/integrations/integrations.routes.js';
+import type {
+  IntegrationsService,
+  ProviderProbe,
+} from './modules/integrations/integrations.service.js';
+import { registerBillingRoutes } from './modules/billing/billing.routes.js';
+import type { BillingRouterService } from './modules/billing/billing-router.service.js';
+import { registerCatalogRoutes } from './modules/catalog/catalog.routes.js';
+import type { BrandKitService } from './modules/catalog/brand-kit.service.js';
+import type { SubjectService } from './modules/catalog/subject.service.js';
+import { registerComplianceRoutes } from './modules/compliance/compliance.routes.js';
+import type { DsarService } from './modules/compliance/dsar.service.js';
+import { registerAiStudioRoutes } from './modules/ai-studio/ai-studio.routes.js';
+import type { UnifiedAIService } from './modules/ai-studio/unified-ai.service.js';
+import type { CreativeStudioService } from './modules/ai-studio/creative-studio.service.js';
+import { registerSocialRoutes } from './modules/social/social.routes.js';
+import type { SocialPostService } from './modules/social/social-post.service.js';
+import { registerMessagingRoutes } from './modules/messaging/messaging.routes.js';
+import type { MessagingService } from './modules/messaging/messaging.service.js';
+import { registerLegacyRoutes } from './modules/legacy-bridge/legacy.routes.js';
+import type { LegacyService } from './modules/legacy-bridge/legacy.service.js';
+
+export interface ApiReadinessResult {
+  mongo: boolean;
+  redis: boolean;
+}
+
+export interface ApiAppDeps {
+  jwtSecret: string;
+  nodeEnv?: string;
+  isProduction?: boolean;
+  additionalOrigins?: string | string[];
+  webBaseUrl?: string;
+  logger?: boolean;
+  resolveMembership?: (input: {
+    userId: string;
+    workspaceId: string;
+  }) => Promise<WorkspaceMembershipRecord | null>;
+  checkReadiness: () => Promise<ApiReadinessResult>;
+  authService: AuthService;
+  integrationsService: IntegrationsService;
+  integrationProbeFn?: ProviderProbe;
+  billingService: BillingRouterService;
+  brandKitService: BrandKitService;
+  subjectService: SubjectService;
+  dsarService: DsarService;
+  unifiedAIService: UnifiedAIService;
+  creativeStudioService: CreativeStudioService;
+  socialPostService: SocialPostService;
+  messagingService: MessagingService;
+  legacyService: LegacyService;
+}
+
+/**
+ * Builds the Phase 1 Fastify API application with strict CORS, cookie support,
+ * fail-closed workspace auth guard, /healthz readiness probe, and all v1 + legacy routes.
+ */
+export async function buildApiApp(deps: ApiAppDeps): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: deps.logger ?? false,
+    trustProxy: true,
+  });
+
+  await app.register(cookie);
+
+  await registerCorsPlugin(app, {
+    nodeEnv: deps.nodeEnv,
+    additionalOrigins: deps.additionalOrigins,
+    strictOriginPaths: ['/api/chat'],
+  });
+
+  configureAuthGuard(app, {
+    jwtSecret: deps.jwtSecret,
+    resolveMembership: deps.resolveMembership,
+  });
+
+  app.get('/healthz', async (_request, reply) => {
+    try {
+      const readiness = await deps.checkReadiness();
+      const ok = readiness.mongo && readiness.redis;
+      return await reply.code(ok ? 200 : 503).send({
+        status: ok ? 'ok' : 'degraded',
+        service: 'intellivia-api',
+        mongo: readiness.mongo ? 'up' : 'down',
+        redis: readiness.redis ? 'up' : 'down',
+      });
+    } catch {
+      return await reply.code(503).send({
+        status: 'degraded',
+        service: 'intellivia-api',
+        mongo: 'down',
+        redis: 'down',
+      });
+    }
+  });
+
+  registerAuthRoutes(app, {
+    authService: deps.authService,
+    jwtSecret: deps.jwtSecret,
+    isProduction: deps.isProduction,
+  });
+
+  registerIntegrationRoutes(app, {
+    integrationsService: deps.integrationsService,
+    probeFn: deps.integrationProbeFn,
+  });
+
+  registerBillingRoutes(app, {
+    billingService: deps.billingService,
+  });
+
+  registerCatalogRoutes(app, {
+    brandKitService: deps.brandKitService,
+    subjectService: deps.subjectService,
+    jwtSecret: deps.jwtSecret,
+  });
+
+  registerComplianceRoutes(app, {
+    dsarService: deps.dsarService,
+  });
+
+  registerAiStudioRoutes(app, {
+    unifiedAIService: deps.unifiedAIService,
+    creativeStudioService: deps.creativeStudioService,
+    brandKitService: deps.brandKitService,
+    subjectService: deps.subjectService,
+    webBaseUrl: deps.webBaseUrl,
+  });
+
+  registerSocialRoutes(app, {
+    socialPostService: deps.socialPostService,
+  });
+
+  registerMessagingRoutes(app, {
+    messagingService: deps.messagingService,
+  });
+
+  registerLegacyRoutes(app, {
+    service: deps.legacyService,
+    jwtSecret: deps.jwtSecret,
+    nodeEnv: deps.nodeEnv,
+    additionalOrigins: deps.additionalOrigins,
+  });
+
+  await app.ready();
+  return app;
+}
