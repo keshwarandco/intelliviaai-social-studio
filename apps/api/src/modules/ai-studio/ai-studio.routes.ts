@@ -1,6 +1,10 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { ZodError, z } from 'zod';
-import { AspectRatioSchema } from '@intellivia/shared';
+import {
+  AspectRatioSchema,
+  MultiRatioCreativeSchema,
+  RunwayVideoRequestSchema,
+} from '@intellivia/shared';
 import { requireWorkspaceAuth } from '../../plugins/auth-guard.js';
 import { CreditLedgerError, InsufficientCreditsError } from '../billing/credit-ledger.service.js';
 import { BrandKitService, CatalogError } from '../catalog/brand-kit.service.js';
@@ -13,14 +17,24 @@ import {
   ASPECT_RATIO_DIMENSIONS,
 } from './creative-studio.service.js';
 import { AiCopyProviderSchema, UnifiedAIService } from './unified-ai.service.js';
+import type { VideoStudioService } from './video-studio.service.js';
 
 export interface AiStudioRoutesOptions {
   unifiedAIService: UnifiedAIService;
   creativeStudioService: CreativeStudioService;
+  videoStudioService?: VideoStudioService;
   brandKitService: Pick<BrandKitService, 'getBrandKit'>;
   subjectService: Pick<SubjectService, 'getSubject'>;
   webBaseUrl?: string;
 }
+
+const AiVideoRouteBodySchema = RunwayVideoRequestSchema.extend({
+  idempotencyKey: z.string().trim().min(1).max(160).optional(),
+});
+
+const AiVideoParamsSchema = z.object({
+  taskId: z.string().trim().min(1).max(256),
+});
 
 const AiCopyRouteBodySchema = z
   .object({
@@ -219,6 +233,111 @@ export function registerAiStudioRoutes(
           expiresInSeconds: body.expiresInSeconds,
         });
         return await reply.code(200).send(result);
+      } catch (err) {
+        return handleRouteError(reply, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/ai/video',
+    { preHandler: [requireWorkspaceAuth(['ai:generate'])] },
+    async (request, reply) => {
+      try {
+        const ctx = request.workspaceContext;
+        if (!ctx) {
+          return await reply.code(403).send({ error: 'Workspace context required' });
+        }
+        if (!options.videoStudioService) {
+          return await reply
+            .code(503)
+            .send({ error: 'Video studio service is not configured', code: 'SERVICE_UNAVAILABLE' });
+        }
+        const body = AiVideoRouteBodySchema.parse(request.body ?? {});
+        const subject = body.subjectId
+          ? await options.subjectService.getSubject(ctx.workspaceId, body.subjectId)
+          : null;
+
+        const result = await options.videoStudioService.generateVideo({
+          workspaceId: ctx.workspaceId,
+          organizationId: ctx.organizationId,
+          userId: ctx.userId,
+          subjectId: subject?.id ?? body.subjectId,
+          imageUrl: body.imageUrl,
+          prompt: body.prompt,
+          durationSec: body.durationSec,
+          ratio: body.ratio,
+          idempotencyKey: body.idempotencyKey,
+        });
+        return await reply.code(200).send(result);
+      } catch (err) {
+        return handleRouteError(reply, err);
+      }
+    }
+  );
+
+  app.get(
+    '/api/v1/ai/video/:taskId',
+    { preHandler: [requireWorkspaceAuth(['ai:generate'])] },
+    async (request, reply) => {
+      try {
+        const ctx = request.workspaceContext;
+        if (!ctx) {
+          return await reply.code(403).send({ error: 'Workspace context required' });
+        }
+        if (!options.videoStudioService) {
+          return await reply
+            .code(503)
+            .send({ error: 'Video studio service is not configured', code: 'SERVICE_UNAVAILABLE' });
+        }
+        const { taskId } = AiVideoParamsSchema.parse(request.params ?? {});
+        const result = await options.videoStudioService.getVideoStatus({
+          workspaceId: ctx.workspaceId,
+          taskId,
+        });
+        return await reply.code(200).send(result);
+      } catch (err) {
+        return handleRouteError(reply, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/v1/ai/creative-pack',
+    { preHandler: [requireWorkspaceAuth(['ai:generate'])] },
+    async (request, reply) => {
+      try {
+        const ctx = request.workspaceContext;
+        if (!ctx) {
+          return await reply.code(403).send({ error: 'Workspace context required' });
+        }
+        if (!options.videoStudioService) {
+          return await reply
+            .code(503)
+            .send({ error: 'Video studio service is not configured', code: 'SERVICE_UNAVAILABLE' });
+        }
+        const body = MultiRatioCreativeSchema.parse(request.body ?? {});
+        const [brandKit, subject] = await Promise.all([
+          options.brandKitService.getBrandKit(ctx.workspaceId),
+          body.subjectId
+            ? options.subjectService.getSubject(ctx.workspaceId, body.subjectId)
+            : Promise.resolve(null),
+        ]);
+        const cards = options.videoStudioService.generateMultiRatioPack({
+          webBaseUrl,
+          brandKit,
+          subject,
+          headline: body.headline,
+          subhead: body.subhead,
+          ratios: body.ratios,
+        });
+        return await reply.code(200).send({
+          workspaceId: ctx.workspaceId,
+          ...(subject ? { subjectId: subject.id } : {}),
+          cards,
+          isAiGenerated: false,
+          costCredits: 0,
+        });
       } catch (err) {
         return handleRouteError(reply, err);
       }

@@ -62,6 +62,8 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
       { method: 'GET', url: '/api/v1/billing/summary' },
       { method: 'GET', url: '/api/v1/social/posts' },
       { method: 'POST', url: '/api/v1/ai/copy' },
+      { method: 'POST', url: '/api/v1/ai/video' },
+      { method: 'POST', url: '/api/v1/ai/creative-pack' },
       { method: 'POST', url: '/api/v1/messaging/send' },
       { method: 'POST', url: '/api/v1/compliance/dsar/export' },
       { method: 'GET', url: '/api/leads' },
@@ -117,6 +119,7 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
       MSG91_API_KEY: 'msg91-key-1',
       RESEND_API_KEY: 're_test_123',
       RESEND_FROM_EMAIL: 'studio@intelliviaai.com',
+      RUNWAY_API_KEY: 'rw_test_456',
     });
 
     expect(resolveCreds('twilio_sms')).toEqual({
@@ -137,6 +140,9 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
     expect(resolveCreds('resend_email')).toEqual({
       apiKey: 're_test_123',
       fromEmail: 'studio@intelliviaai.com',
+    });
+    expect(resolveCreds('runway')).toEqual({
+      apiKey: 'rw_test_456',
     });
   });
 

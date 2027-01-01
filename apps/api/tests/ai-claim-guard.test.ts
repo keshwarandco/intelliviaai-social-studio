@@ -12,6 +12,9 @@ import { AiStudioError, auditGeneratedCopy } from '../src/modules/ai-studio/clai
 import { buildEdgeRenderUrl, CreativeStudioService } from '../src/modules/ai-studio/creative-studio.service.js';
 import { UnifiedAIService, type CredentialResolver } from '../src/modules/ai-studio/unified-ai.service.js';
 import { registerAiStudioRoutes } from '../src/modules/ai-studio/ai-studio.routes.js';
+import { VideoStudioService } from '../src/modules/ai-studio/video-studio.service.js';
+import { InMemoryAiMediaJobStore } from '../src/modules/ai-studio/ai-media-job.store.js';
+import { createLiveIntegrationProbe } from '../src/modules/integrations/live-probe.js';
 import { createInMemoryAuthStore, TEST_JWT_SECRET } from './helpers/auth-test-app.js';
 
 function makeInMemoryBrandKitStore(initial?: StoredBrandKit): BrandKitStore {
@@ -982,6 +985,380 @@ describe('AI Studio Fastify routes & RBAC', () => {
       payload: { filename: 'clinic.webp', contentType: 'image/webp' },
     });
     expect(missingLenPresign.statusCode).toBe(400);
+
+    const unconfiguredVideo = await app.inject({
+      method: 'POST',
+      url: '/api/v1/ai/video',
+      headers: { authorization: `Bearer ${creatorToken}`, 'x-workspace-id': wsId },
+      payload: { imageUrl: 'https://cdn.example.com/a.png', prompt: 'Zoom', durationSec: 5, ratio: '9:16' },
+    });
+    expect(unconfiguredVideo.statusCode).toBe(503);
+    expect(unconfiguredVideo.json().code).toBe('SERVICE_UNAVAILABLE');
     await app.close();
+  });
+});
+
+describe('VideoStudioService (Runway seedance2_5), Multi-Ratio Pack & Video Routes', () => {
+  it('reserves Runway credits (15/25), supports BYOK at 0 credits, refunds on 502, and tracks task status', async () => {
+    const ledger = new CreditLedgerService(new InMemoryAtomicCreditStore({ org1: 40, 'org-byok': 0 }));
+    const jobStore = new InMemoryAiMediaJobStore();
+
+    const integrationsService: CredentialResolver = {
+      async resolveProviderCredentials(workspaceId, provider) {
+        if (provider !== 'runway') {
+          throw new IntegrationError(404, `Unexpected provider ${provider}`);
+        }
+        if (workspaceId === 'ws-byok') {
+          return { mode: 'byo_app_credentials', isByok: true, secrets: { apiKey: 'rw-byok-secret-123' } };
+        }
+        return { mode: 'platform_managed', isByok: false, secrets: { apiKey: 'rw-plat-secret-999' } };
+      },
+    };
+
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'rw_task_5s', status: 'PENDING' }), { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'rw_task_10s', status: 'RUNNING' }), { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'rw_task_byok', status: 'PENDING' }), { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response('Bad Gateway with rw-plat-secret-999', { status: 502 })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'rw_task_5s',
+            status: 'SUCCEEDED',
+            output: ['https://cdn.runwayml.com/videos/rw_task_5s.mp4'],
+          }),
+          { status: 200 }
+        )
+      );
+
+    const videoStudio = new VideoStudioService({
+      integrationsService,
+      creditLedgerService: ledger,
+      jobStore,
+      fetchImpl: fetchMock,
+    });
+
+    // 5s video -> 15 credits
+    const res5s = await videoStudio.generateVideo({
+      workspaceId: 'ws-1',
+      organizationId: 'org1',
+      userId: 'u1',
+      subjectId: 'subj-1',
+      imageUrl: 'https://cdn.example.com/input.png',
+      prompt: 'Slow cinematic dolly zoom',
+      durationSec: 5,
+      ratio: '9:16',
+    });
+    expect(res5s).toEqual({
+      taskId: 'rw_task_5s',
+      status: 'queued',
+      provider: 'runway',
+      model: 'seedance2_5',
+      isAiGenerated: true,
+      byokBypass: false,
+      creditsUsed: 15,
+    });
+    expect(await ledger.getBalance('org1')).toBe(25);
+
+    // Check Runway request headers & payload
+    const [url1, init1] = fetchMock.mock.calls[0];
+    expect(url1).toBe('https://api.runwayml.com/v1/image_to_video');
+    expect((init1?.headers as Record<string, string>)['X-Runway-Version']).toBe('2024-11-06');
+    expect((init1?.headers as Record<string, string>).Authorization).toBe('Bearer rw-plat-secret-999');
+    expect(JSON.parse(String(init1?.body))).toEqual({
+      model: 'seedance2_5',
+      promptImage: 'https://cdn.example.com/input.png',
+      promptText: 'Slow cinematic dolly zoom',
+      duration: 5,
+      ratio: '9:16',
+    });
+
+    // 10s video -> 25 credits
+    const res10s = await videoStudio.generateVideo({
+      workspaceId: 'ws-1',
+      organizationId: 'org1',
+      userId: 'u1',
+      imageUrl: 'https://cdn.example.com/input.png',
+      prompt: 'Orbit product shot',
+      durationSec: 10,
+      ratio: '16:9',
+    });
+    expect(res10s.creditsUsed).toBe(25);
+    expect(res10s.status).toBe('processing');
+    expect(await ledger.getBalance('org1')).toBe(0);
+
+    // BYOK workspace with 0 credits succeeds at 0 credits
+    const resByok = await videoStudio.generateVideo({
+      workspaceId: 'ws-byok',
+      organizationId: 'org-byok',
+      userId: 'u2',
+      imageUrl: 'https://cdn.example.com/byok.png',
+      prompt: 'Clinic walkthrough',
+      durationSec: 5,
+      ratio: '1:1',
+    });
+    expect(resByok.byokBypass).toBe(true);
+    expect(resByok.creditsUsed).toBe(0);
+    expect(resByok.model).toBe('seedance2_5');
+    expect(resByok.isAiGenerated).toBe(true);
+
+    // Top-up org1 with 20 credits and verify 502 refunds credits & redacts secrets
+    await ledger.grantCredits({
+      organizationId: 'org1',
+      idempotencyKey: 'topup-video-1',
+      amount: 20,
+      provider: 'stripe',
+      providerEventId: 'evt_vid_1',
+    });
+    let caught: Error | null = null;
+    try {
+      await videoStudio.generateVideo({
+        workspaceId: 'ws-1',
+        organizationId: 'org1',
+        userId: 'u1',
+        imageUrl: 'https://cdn.example.com/fail.png',
+        prompt: 'Should fail and refund',
+        durationSec: 5,
+        ratio: '9:16',
+      });
+    } catch (err) {
+      caught = err as Error;
+    }
+    expect(caught).toBeInstanceOf(AiStudioError);
+    expect((caught as AiStudioError).statusCode).toBe(502);
+    expect(caught?.message).not.toContain('rw-plat-secret-999');
+    expect(await ledger.getBalance('org1')).toBe(20);
+
+    // Status polling updates persisted job and enforces workspace isolation
+    const statusOk = await videoStudio.getVideoStatus({ workspaceId: 'ws-1', taskId: 'rw_task_5s' });
+    expect(statusOk).toMatchObject({
+      taskId: 'rw_task_5s',
+      status: 'succeeded',
+      videoUrl: 'https://cdn.runwayml.com/videos/rw_task_5s.mp4',
+    });
+    await expect(
+      videoStudio.getVideoStatus({ workspaceId: 'ws-other', taskId: 'rw_task_5s' })
+    ).rejects.toThrow(/not found/i);
+  });
+
+  it('generates multi-ratio Edge pack with truncated headline/subhead and deduped ratios', () => {
+    const ledger = new CreditLedgerService(new InMemoryAtomicCreditStore({ org1: 0 }));
+    const integrationsService: CredentialResolver = {
+      async resolveProviderCredentials() {
+        return { mode: 'platform_managed', isByok: false, secrets: { apiKey: 'k' } };
+      },
+    };
+    const videoStudio = new VideoStudioService({ integrationsService, creditLedgerService: ledger });
+
+    const pack = videoStudio.generateMultiRatioPack({
+      webBaseUrl: 'https://app.intelliviaai.com',
+      brandKit: { brandName: 'CareClinic', primaryColor: '#0F172A', accentColor: '#2563EB' },
+      subject: { title: 'X'.repeat(190), subtitle: 'Y'.repeat(275) },
+      ratios: ['1:1', '4:5', '9:16', '16:9', '1:1'],
+    });
+
+    expect(pack).toHaveLength(4);
+    expect(pack.map((c) => c.format)).toEqual(['1:1', '4:5', '9:16', '16:9']);
+    expect(pack[1]).toMatchObject({ format: '4:5', width: 1080, height: 1350 });
+    const parsed = new URL(pack[0].url);
+    expect(parsed.searchParams.get('headline')).toHaveLength(160);
+    expect(parsed.searchParams.get('subhead')).toHaveLength(240);
+  });
+
+  it('serves POST /api/v1/ai/video, GET /api/v1/ai/video/:taskId, and POST /api/v1/ai/creative-pack', async () => {
+    const authStore = createInMemoryAuthStore();
+    const orgId = new mongoose.Types.ObjectId().toHexString();
+    const wsId = new mongoose.Types.ObjectId().toHexString();
+    const creatorId = new mongoose.Types.ObjectId().toHexString();
+    const readonlyId = new mongoose.Types.ObjectId().toHexString();
+
+    authStore.seedOrganization({ id: orgId, name: 'Video Org', slug: 'video-org', status: 'active' });
+    authStore.seedWorkspace({ id: wsId, organizationId: orgId, name: 'Video WS', slug: 'video-ws', country: 'GB', currency: 'GBP', dataRegion: 'uk-eu', status: 'active' });
+    authStore.seedUser({ id: creatorId, email: 'creator@video.test', passwordHash: 'x', name: 'Creator', status: 'active' });
+    authStore.seedUser({ id: readonlyId, email: 'readonly@video.test', passwordHash: 'x', name: 'Readonly', status: 'active' });
+    authStore.seedMembership({ id: 'm1', organizationId: orgId, workspaceId: wsId, userId: creatorId, role: 'CREATOR', status: 'active' });
+    authStore.seedMembership({ id: 'm2', organizationId: orgId, workspaceId: wsId, userId: readonlyId, role: 'ANALYST_READONLY', status: 'active' });
+
+    const ledger = new CreditLedgerService(new InMemoryAtomicCreditStore({ [orgId]: 50 }));
+    const integrationsService: CredentialResolver = {
+      async resolveProviderCredentials() {
+        return { mode: 'platform_managed', isByok: false, secrets: { apiKey: 'rw-route-secret' } };
+      },
+    };
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'rw_route_1', status: 'PENDING' }), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'rw_route_1',
+            status: 'SUCCEEDED',
+            output: ['https://cdn.runwayml.com/videos/rw_route_1.mp4'],
+          }),
+          { status: 200 }
+        )
+      );
+
+    const videoStudioService = new VideoStudioService({
+      integrationsService,
+      creditLedgerService: ledger,
+      jobStore: new InMemoryAiMediaJobStore(),
+      fetchImpl: fetchMock,
+    });
+    const unifiedAIService = new UnifiedAIService({ integrationsService, creditLedgerService: ledger });
+    const creativeStudioService = new CreativeStudioService({ integrationsService, creditLedgerService: ledger });
+    const brandKitService = new BrandKitService({
+      store: makeInMemoryBrandKitStore({
+        id: 'bk1',
+        workspaceId: wsId,
+        brandName: 'CareClinic',
+        primaryColor: '#0F172A',
+        accentColor: '#38BDF8',
+        watermarkEnabled: false,
+        defaultAspectRatios: ['1:1', '4:5'],
+        tone: 'clinical',
+        targetAudiences: [],
+        valuePropositions: [],
+        proofPoints: [],
+        ctaStyles: [],
+        prohibitedClaims: [],
+        mandatoryDisclaimers: [],
+        aiDisclosureEnabled: true,
+        primaryLanguage: 'en-GB',
+        spellingVariant: 'en-GB',
+        currency: 'GBP',
+        contentPillars: [],
+        suggestedSequences: [],
+        posterArchetypes: [],
+        funnelTemplates: [],
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+    });
+    const subjectService = new SubjectService({
+      store: makeInMemorySubjectStore({
+        id: 'subj-1',
+        workspaceId: wsId,
+        subjectType: 'service',
+        title: 'Spring Physio Checkup',
+        subtitle: 'Book your 45-min assessment',
+        mediaAssets: [],
+        attributes: {},
+        complianceFacts: [],
+        status: 'active',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }),
+    });
+
+    const app = Fastify();
+    await app.register(cookie);
+    configureAuthGuard(app, {
+      jwtSecret: TEST_JWT_SECRET,
+      resolveMembership: async ({ userId, workspaceId }) => {
+        const m = authStore.memberships.get(`${workspaceId}:${userId}`);
+        if (!m) return null;
+        return {
+          organizationId: m.organizationId,
+          workspaceId: m.workspaceId,
+          userId: m.userId,
+          role: m.role,
+          dataRegion: 'uk-eu',
+          status: m.status,
+          organizationStatus: 'active',
+          workspaceStatus: 'active',
+        };
+      },
+    });
+    registerAiStudioRoutes(app, {
+      unifiedAIService,
+      creativeStudioService,
+      videoStudioService,
+      brandKitService,
+      subjectService,
+      webBaseUrl: 'https://app.intelliviaai.com',
+    });
+
+    const creatorToken = await signAccessToken({ userId: creatorId, organizationId: orgId, defaultWorkspaceId: wsId }, TEST_JWT_SECRET);
+    const readonlyToken = await signAccessToken({ userId: readonlyId, organizationId: orgId, defaultWorkspaceId: wsId }, TEST_JWT_SECRET);
+
+    const forbidden = await app.inject({
+      method: 'POST',
+      url: '/api/v1/ai/video',
+      headers: { authorization: `Bearer ${readonlyToken}`, 'x-workspace-id': wsId },
+      payload: { imageUrl: 'https://cdn.example.com/a.png', prompt: 'Animate', durationSec: 5, ratio: '9:16' },
+    });
+    expect(forbidden.statusCode).toBe(403);
+
+    const createVideoRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/ai/video',
+      headers: { authorization: `Bearer ${creatorToken}`, 'x-workspace-id': wsId },
+      payload: {
+        subjectId: 'subj-1',
+        imageUrl: 'https://cdn.example.com/a.png',
+        prompt: 'Smooth zoom',
+        durationSec: 5,
+        ratio: '9:16',
+      },
+    });
+    expect(createVideoRes.statusCode).toBe(200);
+    expect(createVideoRes.json()).toMatchObject({
+      taskId: 'rw_route_1',
+      status: 'queued',
+      provider: 'runway',
+      model: 'seedance2_5',
+      isAiGenerated: true,
+      byokBypass: false,
+      creditsUsed: 15,
+    });
+
+    const statusRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/ai/video/rw_route_1',
+      headers: { authorization: `Bearer ${creatorToken}`, 'x-workspace-id': wsId },
+    });
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.json()).toMatchObject({
+      taskId: 'rw_route_1',
+      status: 'succeeded',
+      videoUrl: 'https://cdn.runwayml.com/videos/rw_route_1.mp4',
+    });
+
+    const packRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/ai/creative-pack',
+      headers: { authorization: `Bearer ${creatorToken}`, 'x-workspace-id': wsId },
+      payload: {
+        subjectId: 'subj-1',
+        subhead: 'Z'.repeat(275),
+      },
+    });
+    expect(packRes.statusCode).toBe(200);
+    expect(packRes.json().cards).toHaveLength(4);
+    expect(packRes.json().cards.map((c: { format: string }) => c.format)).toEqual(['1:1', '4:5', '9:16', '16:9']);
+    expect(new URL(packRes.json().cards[0].url).searchParams.get('subhead')).toHaveLength(240);
+
+    await app.close();
+
+    // Verify live-probe supports tiktok, pinterest, and runway
+    const probeFetch = vi.fn<typeof fetch>().mockImplementation(async () => new Response('{}', { status: 200 }));
+    const probe = createLiveIntegrationProbe(probeFetch);
+    await expect(
+      probe({ workspaceId: wsId, integrationId: 'i1', provider: 'runway', authMode: 'byo_app_credentials', secrets: { apiKey: 'rw-key' } })
+    ).resolves.toEqual({ ok: true });
+    await expect(
+      probe({ workspaceId: wsId, integrationId: 'i2', provider: 'tiktok', authMode: 'oauth_managed', secrets: { accessToken: 'tt-tok' } })
+    ).resolves.toEqual({ ok: true });
+    await expect(
+      probe({ workspaceId: wsId, integrationId: 'i3', provider: 'pinterest', authMode: 'oauth_managed', secrets: { accessToken: 'pin-tok' } })
+    ).resolves.toEqual({ ok: true });
   });
 });

@@ -1,4 +1,7 @@
 import type { IntegrationProvider } from '../models/workspace-integration.model.js';
+import type { CreditLedgerLike } from '../modules/ai-studio/claim-guard.js';
+import { MongoAiMediaJobStore } from '../modules/ai-studio/ai-media-job.store.js';
+import { VideoStudioService } from '../modules/ai-studio/video-studio.service.js';
 import type {
   IntegrationsService,
   PlatformCredentialsProvider,
@@ -55,6 +58,18 @@ export function createEnvPlatformCredentials(
         return compactSecrets({ apiKey: rawEnv.GEMINI_API_KEY });
       case 'anthropic':
         return compactSecrets({ apiKey: rawEnv.ANTHROPIC_API_KEY });
+      case 'runway':
+        return compactSecrets({ apiKey: rawEnv.RUNWAY_API_KEY });
+      case 'tiktok':
+        return compactSecrets({
+          clientKey: rawEnv.TIKTOK_CLIENT_KEY,
+          clientSecret: rawEnv.TIKTOK_CLIENT_SECRET,
+        });
+      case 'pinterest':
+        return compactSecrets({
+          appId: rawEnv.PINTEREST_APP_ID,
+          appSecret: rawEnv.PINTEREST_APP_SECRET,
+        });
       case 'meta':
         return compactSecrets({ appId: rawEnv.META_APP_ID, appSecret: rawEnv.META_APP_SECRET });
       case 'linkedin':
@@ -221,4 +236,21 @@ export function createLegacyChatResponder(options: {
 
     throw new LegacyBridgeError(503, 'Chat service is not configured');
   };
+}
+
+/**
+ * Instantiates VideoStudioService backed by MongoAiMediaJobStore for durable
+ * Runway `seedance2_5` job status and EU AI Act provenance tracking.
+ */
+export function createVideoStudioService(options: {
+  integrationsService: Pick<IntegrationsService, 'resolveProviderCredentials'>;
+  creditLedgerService: CreditLedgerLike;
+  fetchImpl?: typeof fetch;
+}): VideoStudioService {
+  return new VideoStudioService({
+    integrationsService: options.integrationsService,
+    creditLedgerService: options.creditLedgerService,
+    jobStore: new MongoAiMediaJobStore(),
+    fetchImpl: options.fetchImpl,
+  });
 }

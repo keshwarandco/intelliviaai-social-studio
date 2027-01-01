@@ -22,6 +22,7 @@ import type { DsarService } from './modules/compliance/dsar.service.js';
 import { registerAiStudioRoutes } from './modules/ai-studio/ai-studio.routes.js';
 import type { UnifiedAIService } from './modules/ai-studio/unified-ai.service.js';
 import type { CreativeStudioService } from './modules/ai-studio/creative-studio.service.js';
+import type { VideoStudioService } from './modules/ai-studio/video-studio.service.js';
 import { registerSocialRoutes } from './modules/social/social.routes.js';
 import type { SocialPostService } from './modules/social/social-post.service.js';
 import { registerMessagingRoutes } from './modules/messaging/messaging.routes.js';
@@ -55,6 +56,7 @@ export interface ApiAppDeps {
   dsarService: DsarService;
   unifiedAIService: UnifiedAIService;
   creativeStudioService: CreativeStudioService;
+  videoStudioService?: VideoStudioService;
   socialPostService: SocialPostService;
   messagingService: MessagingService;
   legacyService: LegacyService;
@@ -131,6 +133,7 @@ export async function buildApiApp(deps: ApiAppDeps): Promise<FastifyInstance> {
   registerAiStudioRoutes(app, {
     unifiedAIService: deps.unifiedAIService,
     creativeStudioService: deps.creativeStudioService,
+    videoStudioService: deps.videoStudioService,
     brandKitService: deps.brandKitService,
     subjectService: deps.subjectService,
     webBaseUrl: deps.webBaseUrl,

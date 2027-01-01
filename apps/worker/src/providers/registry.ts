@@ -13,6 +13,8 @@ import { LinkedInAdapter } from './linkedin.adapter.js';
 import { GbpAdapter } from './gbp.adapter.js';
 import { YouTubeAdapter } from './youtube.adapter.js';
 import { XAdapter } from './x.adapter.js';
+import { TikTokAdapter } from './tiktok.adapter.js';
+import { PinterestAdapter } from './pinterest.adapter.js';
 import { WhatsAppCloudAdapter } from './whatsapp-cloud.adapter.js';
 import { EmailAdapter } from './email.adapter.js';
 import { TwilioSmsAdapter } from './twilio-sms.adapter.js';
@@ -47,6 +49,8 @@ export function createDefaultSocialAdapters(
   const gbp = new GbpAdapter({ fetchImpl: options.fetchImpl });
   const youtube = new YouTubeAdapter({ fetchImpl: options.fetchImpl });
   const x = new XAdapter({ fetchImpl: options.fetchImpl });
+  const tiktok = new TikTokAdapter({ fetchImpl: options.fetchImpl });
+  const pinterest = new PinterestAdapter({ fetchImpl: options.fetchImpl });
 
   return {
     meta_fb: {
@@ -123,6 +127,30 @@ export function createDefaultSocialAdapters(
           caption: input.caption,
           credentials: {
             accessToken: input.credentials.accessToken ?? '',
+          },
+        }),
+    },
+    tiktok: {
+      publish: (input) =>
+        tiktok.publish({
+          title: input.title,
+          caption: input.caption,
+          mediaUrls: input.mediaUrls,
+          credentials: {
+            accessToken: input.credentials.accessToken ?? '',
+            privacyLevel: input.credentials.privacyLevel,
+          },
+        }),
+    },
+    pinterest: {
+      publish: (input) =>
+        pinterest.publish({
+          title: input.title,
+          caption: input.caption,
+          mediaUrls: input.mediaUrls,
+          credentials: {
+            accessToken: input.credentials.accessToken ?? '',
+            boardId: input.credentials.boardId,
           },
         }),
     },

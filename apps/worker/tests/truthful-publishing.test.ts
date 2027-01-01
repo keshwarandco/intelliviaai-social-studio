@@ -10,6 +10,8 @@ import { LinkedInAdapter } from '../src/providers/linkedin.adapter.js';
 import { GbpAdapter } from '../src/providers/gbp.adapter.js';
 import { YouTubeAdapter } from '../src/providers/youtube.adapter.js';
 import { XAdapter } from '../src/providers/x.adapter.js';
+import { TikTokAdapter } from '../src/providers/tiktok.adapter.js';
+import { PinterestAdapter } from '../src/providers/pinterest.adapter.js';
 import { WhatsAppCloudAdapter } from '../src/providers/whatsapp-cloud.adapter.js';
 import { EmailAdapter, buildInboundReplyToAddress } from '../src/providers/email.adapter.js';
 import { TwilioSmsAdapter } from '../src/providers/twilio-sms.adapter.js';
@@ -673,7 +675,9 @@ describe('OutboxPoller, 9 provider adapters, and Lightsail boot guard', () => {
         'linkedin',
         'google_business',
         'youtube',
+        'tiktok',
         'x_twitter',
+        'pinterest',
       ])
     );
 
@@ -779,5 +783,159 @@ describe('OutboxPoller, 9 provider adapters, and Lightsail boot guard', () => {
         { requireMongo: true }
       )
     ).toThrow(/MONGODB_URI/);
+  });
+
+  it('publishes truthfully via TikTokAdapter and PinterestAdapter and marks FAILED or DELIVERY_UNKNOWN on errors', async () => {
+    const tiktokFetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: { publish_id: 'tt_pub_123' }, error: { code: 'ok', message: '' } }), { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: 'spam_risk_too_many_posts', message: 'Rate limited' } }), { status: 429 })
+      )
+      .mockResolvedValueOnce(new Response('Gateway Timeout', { status: 504 }));
+
+    const tiktok = new TikTokAdapter({ fetchImpl: tiktokFetch });
+    const pinterestFetch = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'pin_456' }), { status: 201 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ message: 'Invalid board' }), { status: 400 }))
+      .mockResolvedValueOnce(new Response('Bad Gateway', { status: 502 }));
+
+    const pinterest = new PinterestAdapter({ fetchImpl: pinterestFetch });
+
+    // 1. Both succeed -> PUBLISHED
+    const okOutcome = await executeSocialDispatchJob(
+      {
+        postId: 'p-tt-pin-1',
+        workspaceId: 'ws1',
+        title: 'Spring Reel',
+        caption: 'New treatment launch',
+        mediaUrls: ['https://cdn.example.com/reel.mp4'],
+        targets: [
+          { provider: 'tiktok', integrationId: 'int-tt', credentials: { accessToken: 'tt-tok' } },
+          { provider: 'pinterest', integrationId: 'int-pin', credentials: { accessToken: 'pin-tok', boardId: 'board-1' } },
+        ],
+        leaseToken: 'lease-tt-1',
+      },
+      {
+        tiktok: {
+          publish: (input) =>
+            tiktok.publish({
+              title: input.title,
+              caption: input.caption,
+              mediaUrls: input.mediaUrls,
+              credentials: { accessToken: input.credentials.accessToken ?? '' },
+            }),
+        },
+        pinterest: {
+          publish: (input) =>
+            pinterest.publish({
+              title: input.title,
+              caption: input.caption,
+              mediaUrls: input.mediaUrls,
+              credentials: {
+                accessToken: input.credentials.accessToken ?? '',
+                boardId: input.credentials.boardId,
+              },
+            }),
+        },
+      }
+    );
+    expect(okOutcome.nextState).toBe('PUBLISHED');
+    expect(okOutcome.targetResults[0]).toMatchObject({ provider: 'tiktok', status: 'PUBLISHED', externalPostId: 'tt_pub_123' });
+    expect(okOutcome.targetResults[1]).toMatchObject({ provider: 'pinterest', status: 'PUBLISHED', externalPostId: 'pin_456' });
+    expect(tiktokFetch.mock.calls[0][0]).toBe('https://open.tiktokapis.com/v2/post/publish/video/init/');
+    expect(pinterestFetch.mock.calls[0][0]).toBe('https://api.pinterest.com/v5/pins');
+
+    // 2. Missing media URL -> FAILED truthfully without hitting network
+    const missingMediaOutcome = await executeSocialDispatchJob(
+      {
+        postId: 'p-tt-pin-missing',
+        workspaceId: 'ws1',
+        caption: 'No media',
+        mediaUrls: [],
+        targets: [
+          { provider: 'tiktok', integrationId: 'int-tt', credentials: { accessToken: 'tt-tok' } },
+          { provider: 'pinterest', integrationId: 'int-pin', credentials: { accessToken: 'pin-tok' } },
+        ],
+        leaseToken: 'lease-tt-2',
+      },
+      createDefaultSocialAdapters({ fetchImpl: tiktokFetch })
+    );
+    expect(missingMediaOutcome.nextState).toBe('FAILED');
+    expect(missingMediaOutcome.targetResults.every((t) => t.status === 'FAILED')).toBe(true);
+
+    // 3. 4xx API errors -> FAILED truthfully
+    const failedOutcome = await executeSocialDispatchJob(
+      {
+        postId: 'p-tt-pin-4xx',
+        workspaceId: 'ws1',
+        caption: 'Error test',
+        mediaUrls: ['https://cdn.example.com/media.mp4'],
+        targets: [
+          { provider: 'tiktok', integrationId: 'int-tt', credentials: { accessToken: 'tt-tok' } },
+          { provider: 'pinterest', integrationId: 'int-pin', credentials: { accessToken: 'pin-tok' } },
+        ],
+        leaseToken: 'lease-tt-3',
+      },
+      {
+        tiktok: {
+          publish: (input) =>
+            tiktok.publish({
+              caption: input.caption,
+              mediaUrls: input.mediaUrls,
+              credentials: { accessToken: input.credentials.accessToken ?? '' },
+            }),
+        },
+        pinterest: {
+          publish: (input) =>
+            pinterest.publish({
+              caption: input.caption,
+              mediaUrls: input.mediaUrls,
+              credentials: { accessToken: input.credentials.accessToken ?? '' },
+            }),
+        },
+      }
+    );
+    expect(failedOutcome.nextState).toBe('FAILED');
+    expect(failedOutcome.targetResults[0].status).toBe('FAILED');
+    expect(failedOutcome.targetResults[1].status).toBe('FAILED');
+
+    // 4. 504 / 502 gateway errors -> DELIVERY_UNKNOWN truthfully
+    const unknownOutcome = await executeSocialDispatchJob(
+      {
+        postId: 'p-tt-pin-5xx',
+        workspaceId: 'ws1',
+        caption: 'Ambiguous test',
+        mediaUrls: ['https://cdn.example.com/media.mp4'],
+        targets: [
+          { provider: 'tiktok', integrationId: 'int-tt', credentials: { accessToken: 'tt-tok' } },
+          { provider: 'pinterest', integrationId: 'int-pin', credentials: { accessToken: 'pin-tok' } },
+        ],
+        leaseToken: 'lease-tt-4',
+      },
+      {
+        tiktok: {
+          publish: (input) =>
+            tiktok.publish({
+              caption: input.caption,
+              mediaUrls: input.mediaUrls,
+              credentials: { accessToken: input.credentials.accessToken ?? '' },
+            }),
+        },
+        pinterest: {
+          publish: (input) =>
+            pinterest.publish({
+              caption: input.caption,
+              mediaUrls: input.mediaUrls,
+              credentials: { accessToken: input.credentials.accessToken ?? '' },
+            }),
+        },
+      }
+    );
+    expect(unknownOutcome.nextState).toBe('DELIVERY_UNKNOWN');
+    expect(unknownOutcome.reconciliationRequired).toBe(true);
+    expect(unknownOutcome.targetResults[0].status).toBe('DELIVERY_UNKNOWN');
+    expect(unknownOutcome.targetResults[1].status).toBe('DELIVERY_UNKNOWN');
   });
 });

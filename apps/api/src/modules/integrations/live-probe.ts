@@ -10,7 +10,6 @@ interface HttpProbeTarget {
 }
 
 const REQUIRED_CREDENTIAL_KEYS: Partial<Record<IntegrationProvider, string[]>> = {
-  runway: ['apiKey'],
   smsgatewayhub_dlt: ['apiKey', 'senderHeader', 'dltEntityId'],
   msg91_dlt: ['apiKey', 'senderHeader', 'dltEntityId'],
   web_push: ['publicKey', 'privateKey'],
@@ -94,6 +93,30 @@ const HTTP_PROBE_TARGETS: Partial<Record<IntegrationProvider, HttpProbeTarget>> 
     buildRequest: (s) => ({
       url: 'https://openidconnect.googleapis.com/v1/userinfo',
       headers: { Authorization: `Bearer ${s.accessToken}` },
+    }),
+  },
+  tiktok: {
+    requiredKeys: ['accessToken'],
+    buildRequest: (s) => ({
+      url: 'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name',
+      headers: { Authorization: `Bearer ${s.accessToken}` },
+    }),
+  },
+  pinterest: {
+    requiredKeys: ['accessToken'],
+    buildRequest: (s) => ({
+      url: 'https://api.pinterest.com/v5/user_account',
+      headers: { Authorization: `Bearer ${s.accessToken}` },
+    }),
+  },
+  runway: {
+    requiredKeys: ['apiKey'],
+    buildRequest: (s) => ({
+      url: 'https://api.runwayml.com/v1/organization',
+      headers: {
+        Authorization: `Bearer ${s.apiKey}`,
+        'X-Runway-Version': '2024-11-06',
+      },
     }),
   },
 };

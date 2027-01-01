@@ -17,6 +17,8 @@ import { DsarService } from '../../src/modules/compliance/dsar.service.js';
 import type { DsarStore } from '../../src/modules/compliance/dsar.store.js';
 import { UnifiedAIService } from '../../src/modules/ai-studio/unified-ai.service.js';
 import { CreativeStudioService } from '../../src/modules/ai-studio/creative-studio.service.js';
+import { VideoStudioService } from '../../src/modules/ai-studio/video-studio.service.js';
+import { InMemoryAiMediaJobStore } from '../../src/modules/ai-studio/ai-media-job.store.js';
 import { SocialPostService } from '../../src/modules/social/social-post.service.js';
 import { InMemorySocialPostStore } from '../../src/modules/social/social-post.store.js';
 import { MessagingService } from '../../src/modules/messaging/messaging.service.js';
@@ -190,6 +192,11 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     integrationsService,
     creditLedgerService: creditLedger,
   });
+  const videoStudioService = new VideoStudioService({
+    integrationsService,
+    creditLedgerService: creditLedger,
+    jobStore: new InMemoryAiMediaJobStore(),
+  });
   const socialPostService = new SocialPostService({
     store: new InMemorySocialPostStore(),
     enqueueOutbox: async () => ({}),
@@ -229,6 +236,7 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     dsarService,
     unifiedAIService,
     creativeStudioService,
+    videoStudioService,
     socialPostService,
     messagingService,
     legacyService,

@@ -10,6 +10,7 @@ import {
   createEnvPlatformCredentials,
   createLegacyChatResponder,
   createLiveIntegrationProbe,
+  createVideoStudioService,
   withTimeout,
   type RedisStatsClient,
 } from './config/server-wiring.js';
@@ -129,6 +130,10 @@ export async function startApiServer(
           bucket: rawEnv.R2_BUCKET,
           publicBaseUrl: rawEnv.R2_PUBLIC_BASE_URL,
         },
+      }),
+      videoStudioService: createVideoStudioService({
+        integrationsService,
+        creditLedgerService: creditLedger,
       }),
       socialPostService: new SocialPostService(),
       messagingService: new MessagingService({
