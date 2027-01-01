@@ -6,8 +6,10 @@ import {
   extractProviderApiKey,
   postProviderJson,
   redactApiSecrets,
+  reserveCreditsAllowingRefundRetry,
+  type CreditLedgerLike,
 } from './claim-guard.js';
-import type { CredentialResolver, CreditLedgerLike } from './unified-ai.service.js';
+import type { CredentialResolver } from './unified-ai.service.js';
 
 export const ASPECT_RATIO_DIMENSIONS: Record<AspectRatio, { width: number; height: number }> = {
   '1:1': { width: 1080, height: 1080 },
@@ -140,7 +142,7 @@ export interface PresignedUploadResult {
   method: 'PUT';
   objectKey: string;
   publicUrl?: string;
-  headers: { 'Content-Type': string };
+  headers: { 'Content-Type': string; 'Content-Length': string };
   expiresInSeconds: number;
   expiresAt: string;
 }
@@ -173,10 +175,14 @@ function sanitizeUploadFilename(rawFilename: string, contentType: (typeof ALLOWE
     .replace(/[^a-zA-Z0-9._-]/g, '-')
     .replace(/-+/g, '-')
     .replace(/^[._-]+/, '')
+    .replace(/[._-]+$/, '')
     .slice(0, 120);
   const ext = CONTENT_TYPE_EXTENSION[contentType];
   if (!cleaned) return `asset${ext}`;
-  return cleaned.includes('.') ? cleaned : `${cleaned}${ext}`;
+  // Strip any user-supplied extension so contentType strictly controls the stored extension.
+  const withoutExt = cleaned.replace(/\.[^.]+$/, '').replace(/[._-]+$/, '');
+  const stem = (withoutExt || 'asset').slice(0, 120 - ext.length);
+  return `${stem}${ext}`;
 }
 
 function encodeRfc3986(value: string): string {
@@ -237,7 +243,7 @@ export class CreativeStudioService {
     const parsed = GenerateVisualSchema.parse(input);
     const idempotencyKey = parsed.idempotencyKey ?? `ai-image:${randomUUID()}`;
     const creds = await this.integrationsService.resolveProviderCredentials(parsed.workspaceId, 'google_gemini');
-    const reservation = await this.creditLedgerService.reserveCredits({
+    const reservation = await reserveCreditsAllowingRefundRetry(this.creditLedgerService, {
       organizationId: parsed.organizationId,
       workspaceId: parsed.workspaceId,
       idempotencyKey,
@@ -245,6 +251,8 @@ export class CreativeStudioService {
       category: 'ai_image',
       byokBypass: creds.isByok,
     });
+    const activeKey = reservation.idempotencyKey;
+    let settled = reservation.status === 'settled';
 
     const prompt = input.brandKit?.brandName
       ? `${parsed.prompt} (Brand: ${input.brandKit.brandName}, Primary color: ${input.brandKit.primaryColor ?? '#0F172A'})`
@@ -257,7 +265,8 @@ export class CreativeStudioService {
         format: parsed.format,
         secrets: { ...creds.secrets },
       });
-      await this.creditLedgerService.settleReservation(idempotencyKey, parsed.organizationId);
+      await this.creditLedgerService.settleReservation(activeKey, parsed.organizationId);
+      settled = true;
       return {
         workspaceId: parsed.workspaceId,
         ...(parsed.subjectId ? { subjectId: parsed.subjectId } : {}),
@@ -266,7 +275,7 @@ export class CreativeStudioService {
         isByok: creds.isByok,
         isAiGenerated: true,
         costCredits: reservation.reservedAmount,
-        idempotencyKey,
+        idempotencyKey: activeKey,
         format: parsed.format,
         dimensions: ASPECT_RATIO_DIMENSIONS[parsed.format],
         mediaUrl: output.mediaUrl,
@@ -275,7 +284,9 @@ export class CreativeStudioService {
       };
     } catch (err) {
       const safeReason = err instanceof Error ? redactApiSecrets(err.message, creds.secrets) : 'Gemini visual generation failed';
-      await this.creditLedgerService.refundReservation(idempotencyKey, safeReason, parsed.organizationId);
+      if (!settled) {
+        await this.creditLedgerService.refundReservation(activeKey, safeReason, parsed.organizationId);
+      }
       if (err instanceof AiStudioError) throw new AiStudioError(err.statusCode, safeReason, err.code);
       throw new AiStudioError(502, safeReason, 'GEMINI_VISUAL_FAILED');
     }
@@ -320,12 +331,14 @@ export class CreativeStudioService {
     const credentialScope = `${dateStamp}/auto/s3/aws4_request`;
     const canonicalUri = `/${[bucket, ...objectKey.split('/')].map(encodeRfc3986).join('/')}`;
 
+    const contentLengthStr = String(input.contentLengthBytes);
+    const signedHeaders = 'content-length;content-type;host';
     const queryPairs: Array<[string, string]> = [
       ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
       ['X-Amz-Credential', `${accessKeyId}/${credentialScope}`],
       ['X-Amz-Date', amzDate],
       ['X-Amz-Expires', String(ttl)],
-      ['X-Amz-SignedHeaders', 'content-type;host'],
+      ['X-Amz-SignedHeaders', signedHeaders],
     ];
     queryPairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     const canonicalQuery = queryPairs.map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`).join('&');
@@ -333,8 +346,8 @@ export class CreativeStudioService {
       'PUT',
       canonicalUri,
       canonicalQuery,
-      `content-type:${contentType}\nhost:${host}\n`,
-      'content-type;host',
+      `content-length:${contentLengthStr}\ncontent-type:${contentType}\nhost:${host}\n`,
+      signedHeaders,
       'UNSIGNED-PAYLOAD',
     ].join('\n');
 
@@ -350,7 +363,7 @@ export class CreativeStudioService {
       method: 'PUT',
       objectKey,
       ...(publicBase ? { publicUrl: `${publicBase}/${objectKey}` } : {}),
-      headers: { 'Content-Type': contentType },
+      headers: { 'Content-Type': contentType, 'Content-Length': contentLengthStr },
       expiresInSeconds: ttl,
       expiresAt: new Date(issuedAt.getTime() + ttl * 1000).toISOString(),
     };

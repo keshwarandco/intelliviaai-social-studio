@@ -1,4 +1,11 @@
+import { randomUUID } from 'node:crypto';
+import type { CreditLedgerService, ReservationParams, ReservationResult } from '../billing/credit-ledger.service.js';
 import { redactSecretValues } from '../integrations/vault-crypto.js';
+
+export type CreditLedgerLike = Pick<
+  CreditLedgerService,
+  'reserveCredits' | 'settleReservation' | 'refundReservation'
+>;
 
 export class AiStudioError extends Error {
   public readonly statusCode: number;
@@ -109,6 +116,24 @@ export function extractProviderApiKey(provider: string, secrets: Record<string, 
     throw new AiStudioError(503, `Missing API key for provider ${provider}`, 'MISSING_CREDENTIALS');
   }
   return key.trim();
+}
+
+/**
+ * Reserves credits under the caller's idempotencyKey, allocating a fresh `:retry:<suffix>` key
+ * when the original reservation was already refunded after a transient failure.
+ */
+export async function reserveCreditsAllowingRefundRetry(
+  creditLedgerService: CreditLedgerLike,
+  params: ReservationParams
+): Promise<ReservationResult> {
+  const reservation = await creditLedgerService.reserveCredits(params);
+  if (reservation.status !== 'refunded') {
+    return reservation;
+  }
+  return creditLedgerService.reserveCredits({
+    ...params,
+    idempotencyKey: `${params.idempotencyKey}:retry:${randomUUID().slice(0, 8)}`,
+  });
 }
 
 export async function postProviderJson(

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { BrandKitInput, MarketingSubjectInput } from '@intellivia/shared';
 import type { IntegrationProvider } from '../../models/workspace-integration.model.js';
-import type { CreditLedgerService, ReservationResult } from '../billing/credit-ledger.service.js';
+import { InsufficientCreditsError, type ReservationResult } from '../billing/credit-ledger.service.js';
 import type { ResolvedProviderCredentials } from '../integrations/integrations.service.js';
 import {
   AiStudioError,
@@ -10,10 +10,12 @@ import {
   extractProviderApiKey,
   postProviderJson,
   redactApiSecrets,
+  reserveCreditsAllowingRefundRetry,
   type ClaimAuditResult,
+  type CreditLedgerLike,
 } from './claim-guard.js';
 
-export { AiStudioError };
+export { AiStudioError, type CreditLedgerLike };
 
 export const AI_COPY_PROVIDERS = ['openai', 'anthropic', 'google_gemini'] as const;
 export type AiCopyProvider = (typeof AI_COPY_PROVIDERS)[number];
@@ -25,8 +27,6 @@ const DEFAULT_TIMEOUT_MS = 25_000;
 export interface CredentialResolver {
   resolveProviderCredentials(workspaceId: string, provider: IntegrationProvider): Promise<ResolvedProviderCredentials>;
 }
-
-export type CreditLedgerLike = Pick<CreditLedgerService, 'reserveCredits' | 'settleReservation' | 'refundReservation'>;
 
 export interface BrandKitCopyContext extends Partial<BrandKitInput> {
   brandName: string;
@@ -272,8 +272,10 @@ export class UnifiedAIService {
 
     let activeReservation: { key: string; reservation: ReservationResult } | null = null;
     let settled = false;
+    let insufficientCreditsErr: InsufficientCreditsError | null = null;
+    let hasNonCreditFailure = false;
     const refundActive = async (reason: string): Promise<void> => {
-      if (!activeReservation || settled) return;
+      if (!activeReservation || settled || activeReservation.reservation.status === 'settled') return;
       const key = activeReservation.key;
       activeReservation = null;
       await this.creditLedgerService.refundReservation(key, reason, parsed.organizationId);
@@ -282,21 +284,21 @@ export class UnifiedAIService {
     try {
       for (let i = 0; i < candidates.length; i++) {
         const { provider, creds } = candidates[i];
-        if (!activeReservation || activeReservation.reservation.byokBypass !== creds.isByok) {
-          if (activeReservation) await refundActive(`Switched to ${creds.isByok ? 'BYOK' : 'platform'} provider ${provider}`);
-          const reservationKey = i === 0 ? baseKey : `${baseKey}:${provider}`;
-          const reservation = await this.creditLedgerService.reserveCredits({
-            organizationId: parsed.organizationId,
-            workspaceId: parsed.workspaceId,
-            idempotencyKey: reservationKey,
-            amount: this.copyCreditCost,
-            category: 'ai_copy',
-            byokBypass: creds.isByok,
-          });
-          activeReservation = { key: reservationKey, reservation };
-        }
-
         try {
+          if (!activeReservation || activeReservation.reservation.byokBypass !== creds.isByok) {
+            if (activeReservation) await refundActive(`Switched to ${creds.isByok ? 'BYOK' : 'platform'} provider ${provider}`);
+            const reservationKey = i === 0 ? baseKey : `${baseKey}:${provider}`;
+            const reservation = await reserveCreditsAllowingRefundRetry(this.creditLedgerService, {
+              organizationId: parsed.organizationId,
+              workspaceId: parsed.workspaceId,
+              idempotencyKey: reservationKey,
+              amount: this.copyCreditCost,
+              category: 'ai_copy',
+              byokBypass: creds.isByok,
+            });
+            activeReservation = { key: reservation.idempotencyKey, reservation };
+          }
+
           const response = await this.adapters[provider]({
             provider,
             workspaceId: parsed.workspaceId,
@@ -328,15 +330,24 @@ export class UnifiedAIService {
             };
           });
 
-          const violations = Array.from(new Set(auditedVariations.flatMap((v) => v.claimAudit.violations)));
-          const matchedFacts = Array.from(new Set(auditedVariations.flatMap((v) => v.claimAudit.matchedFacts)));
+          const passingVariations = auditedVariations.filter((v) => v.claimAudit.passed);
+          if (passingVariations.length === 0) {
+            const violations = Array.from(new Set(auditedVariations.flatMap((v) => v.claimAudit.violations)));
+            throw new AiStudioError(
+              422,
+              `Generated copy violated brand prohibited claims: ${violations.join(', ')}`,
+              'CLAIM_GUARD_BLOCKED'
+            );
+          }
+
+          const matchedFacts = Array.from(new Set(passingVariations.flatMap((v) => v.claimAudit.matchedFacts)));
           const claimAudit: ClaimAuditResult = {
-            passed: violations.length === 0,
-            violations,
+            passed: true,
+            violations: [],
             matchedFacts,
             unmatchedFacts: complianceFacts.filter((f) => !matchedFacts.includes(f)),
-            disclaimerAppended: auditedVariations.some((v) => v.claimAudit.disclaimerAppended),
-            outputWithDisclaimer: auditedVariations[0].outputWithDisclaimer,
+            disclaimerAppended: passingVariations.some((v) => v.claimAudit.disclaimerAppended),
+            outputWithDisclaimer: passingVariations[0].outputWithDisclaimer,
           };
 
           await this.creditLedgerService.settleReservation(activeReservation.key, parsed.organizationId);
@@ -356,14 +367,29 @@ export class UnifiedAIService {
             costCredits: activeReservation.reservation.reservedAmount,
             idempotencyKey: activeReservation.key,
             claimAudit,
-            variations: auditedVariations,
+            variations: passingVariations,
             attempts,
           };
         } catch (err) {
-          attempts.push({ provider, ok: false, error: redactApiSecrets(err instanceof Error ? err.message : 'Execution failed', creds.secrets) });
+          if (err instanceof AiStudioError && err.code === 'CLAIM_GUARD_BLOCKED') {
+            throw err;
+          }
+          if (err instanceof InsufficientCreditsError) {
+            insufficientCreditsErr ??= err;
+          } else {
+            hasNonCreditFailure = true;
+          }
+          attempts.push({
+            provider,
+            ok: false,
+            error: redactApiSecrets(err instanceof Error ? err.message : 'Execution failed', creds.secrets),
+          });
         }
       }
 
+      if (!hasNonCreditFailure && insufficientCreditsErr) {
+        throw insufficientCreditsErr;
+      }
       const summary = attempts.map((a) => `${a.provider}: ${a.error ?? 'failed'}`).join('; ');
       await refundActive(`AI copy generation failed across all providers: ${summary}`);
       throw new AiStudioError(502, `All AI copy providers failed: ${summary}`, 'AI_ALL_PROVIDERS_FAILED');

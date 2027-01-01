@@ -8,7 +8,7 @@ import { BrandKitService, type BrandKitStore, type StoredBrandKit } from '../src
 import { SubjectService, type StoredMarketingSubject, type SubjectStore } from '../src/modules/catalog/subject.service.js';
 import { IntegrationError, type ResolvedProviderCredentials } from '../src/modules/integrations/integrations.service.js';
 import { configureAuthGuard, signAccessToken } from '../src/plugins/auth-guard.js';
-import { auditGeneratedCopy } from '../src/modules/ai-studio/claim-guard.js';
+import { AiStudioError, auditGeneratedCopy } from '../src/modules/ai-studio/claim-guard.js';
 import { buildEdgeRenderUrl, CreativeStudioService } from '../src/modules/ai-studio/creative-studio.service.js';
 import { UnifiedAIService, type CredentialResolver } from '../src/modules/ai-studio/unified-ai.service.js';
 import { registerAiStudioRoutes } from '../src/modules/ai-studio/ai-studio.routes.js';
@@ -356,6 +356,197 @@ describe('UnifiedAIService failover, credit ledger, BYOK & secret redaction', ()
     expect(r3.provider).toBe('google_gemini');
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  it('retries generatePostVariations with the same idempotencyKey after a refunded failure', async () => {
+    const ledger = new CreditLedgerService(new InMemoryAtomicCreditStore({ org1: 10 }));
+    let calls = 0;
+    const ai = new UnifiedAIService({
+      integrationsService: {
+        async resolveProviderCredentials(_ws, provider) {
+          if (provider === 'openai') {
+            return { mode: 'platform_managed', isByok: false, secrets: { apiKey: 'plat-key' } };
+          }
+          throw new IntegrationError(404, `No integration for ${provider}`);
+        },
+      },
+      creditLedgerService: ledger,
+      adapters: {
+        async openai() {
+          calls += 1;
+          if (calls === 1) {
+            throw new AiStudioError(502, 'Transient upstream timeout', 'AI_PROVIDER_HTTP_ERROR');
+          }
+          return {
+            model: 'gpt-4o-mini',
+            variations: [{ headline: 'Recovered', body: 'Clean post body after retry', cta: 'Book now' }],
+          };
+        },
+      },
+    });
+
+    await expect(
+      ai.generatePostVariations({
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        channel: 'linkedin',
+        prompt: 'Retry test',
+        idempotencyKey: 'copy-retry-1',
+      })
+    ).rejects.toMatchObject({ statusCode: 502, code: 'AI_ALL_PROVIDERS_FAILED' });
+    expect(await ledger.getBalance('org1')).toBe(10);
+
+    const second = await ai.generatePostVariations({
+      workspaceId: 'ws1',
+      organizationId: 'org1',
+      channel: 'linkedin',
+      prompt: 'Retry test',
+      idempotencyKey: 'copy-retry-1',
+    });
+    expect(second.provider).toBe('openai');
+    expect(second.idempotencyKey).toMatch(/^copy-retry-1:retry:[0-9a-f-]+$/);
+    expect(await ledger.getBalance('org1')).toBe(8);
+
+    // Repeating with the already-settled key remains idempotent without double-charging.
+    const replay = await ai.generatePostVariations({
+      workspaceId: 'ws1',
+      organizationId: 'org1',
+      channel: 'linkedin',
+      prompt: 'Retry test',
+      idempotencyKey: second.idempotencyKey,
+    });
+    expect(replay.idempotencyKey).toBe(second.idempotencyKey);
+    expect(await ledger.getBalance('org1')).toBe(8);
+  });
+
+  it('fails over past a 0-balance platform_managed candidate to a BYOK candidate', async () => {
+    const ledger = new CreditLedgerService(new InMemoryAtomicCreditStore({ orgZero: 0 }));
+    const openaiSpy = vi.fn();
+    const ai = new UnifiedAIService({
+      integrationsService: {
+        async resolveProviderCredentials(_ws, provider) {
+          if (provider === 'openai') {
+            return { mode: 'platform_managed', isByok: false, secrets: { apiKey: 'plat-openai' } };
+          }
+          if (provider === 'anthropic') {
+            return { mode: 'byo_app_credentials', isByok: true, secrets: { apiKey: 'byok-anthropic' } };
+          }
+          throw new IntegrationError(404, `No integration for ${provider}`);
+        },
+      },
+      creditLedgerService: ledger,
+      adapters: {
+        openai: openaiSpy,
+        async anthropic() {
+          return {
+            model: 'claude-3-5-haiku-latest',
+            variations: [{ headline: 'BYOK Fallback', body: 'Generated with BYOK key' }],
+          };
+        },
+      },
+    });
+
+    const result = await ai.generatePostVariations({
+      workspaceId: 'ws1',
+      organizationId: 'orgZero',
+      channel: 'linkedin',
+      prompt: 'Failover to BYOK',
+    });
+
+    expect(openaiSpy).not.toHaveBeenCalled();
+    expect(result.provider).toBe('anthropic');
+    expect(result.isByok).toBe(true);
+    expect(result.costCredits).toBe(0);
+    expect(result.attempts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ provider: 'openai', ok: false }),
+        { provider: 'anthropic', ok: true },
+      ])
+    );
+    expect(await ledger.getBalance('orgZero')).toBe(0);
+  });
+
+  it('filters out individual ClaimGuard violations and fails closed 422 when all variations violate', async () => {
+    const ledger = new CreditLedgerService(new InMemoryAtomicCreditStore({ org1: 10 }));
+    const integrationsService: CredentialResolver = {
+      async resolveProviderCredentials(_ws, provider) {
+        if (provider === 'openai') {
+          return { mode: 'platform_managed', isByok: false, secrets: { apiKey: 'plat-key' } };
+        }
+        throw new IntegrationError(404, `No integration for ${provider}`);
+      },
+    };
+
+    const partialAi = new UnifiedAIService({
+      integrationsService,
+      creditLedgerService: ledger,
+      adapters: {
+        async openai() {
+          return {
+            model: 'gpt-4o-mini',
+            variations: [
+              { headline: 'Bad', body: 'This is a guaranteed cure for back pain.' },
+              { headline: 'Good', body: 'Book a physiotherapy consultation today.' },
+            ],
+          };
+        },
+      },
+    });
+
+    const partialRes = await partialAi.generatePostVariations({
+      workspaceId: 'ws1',
+      organizationId: 'org1',
+      channel: 'linkedin',
+      prompt: 'Partial test',
+      brandKit: {
+        brandName: 'CareClinic',
+        prohibitedClaims: ['guaranteed cure'],
+        mandatoryDisclaimers: ['Clinical assessment required.'],
+      },
+    });
+    expect(partialRes.variations).toHaveLength(1);
+    expect(partialRes.variations[0].headline).toBe('Good');
+    expect(partialRes.claimAudit.passed).toBe(true);
+    expect(partialRes.claimAudit.outputWithDisclaimer).toBe(partialRes.variations[0].outputWithDisclaimer);
+    expect(await ledger.getBalance('org1')).toBe(8);
+
+    const blockedAi = new UnifiedAIService({
+      integrationsService,
+      creditLedgerService: ledger,
+      adapters: {
+        async openai() {
+          return {
+            model: 'gpt-4o-mini',
+            variations: [
+              { headline: 'Bad 1', body: 'Guaranteed cure for everyone!' },
+              { headline: 'Bad 2', body: 'Total miracle recovery!' },
+            ],
+          };
+        },
+      },
+    });
+
+    let blockedErr: unknown = null;
+    try {
+      await blockedAi.generatePostVariations({
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        channel: 'linkedin',
+        prompt: 'Blocked test',
+        brandKit: {
+          brandName: 'CareClinic',
+          prohibitedClaims: ['guaranteed cure', 'miracle'],
+        },
+      });
+    } catch (err) {
+      blockedErr = err;
+    }
+
+    expect(blockedErr).toBeInstanceOf(AiStudioError);
+    expect((blockedErr as AiStudioError).statusCode).toBe(422);
+    expect((blockedErr as AiStudioError).code).toBe('CLAIM_GUARD_BLOCKED');
+    expect((blockedErr as AiStudioError).message).toContain('prohibited claims');
+    expect(await ledger.getBalance('org1')).toBe(8);
+  });
 });
 
 describe('CreativeStudioService Gemini visual & R2 SigV4 presigned uploads', () => {
@@ -412,6 +603,59 @@ describe('CreativeStudioService Gemini visual & R2 SigV4 presigned uploads', () 
     expect(await ledger.getBalance('org1')).toBe(7);
   });
 
+  it('retries generateGeminiVisual with the same idempotencyKey after a refunded failure', async () => {
+    const ledger = new CreditLedgerService(new InMemoryAtomicCreditStore({ org1: 15 }));
+    const service = new CreativeStudioService({
+      integrationsService: {
+        async resolveProviderCredentials() {
+          return { mode: 'platform_managed', isByok: false, secrets: { apiKey: 'AIzaRetryKey' } };
+        },
+      },
+      creditLedgerService: ledger,
+      geminiVisualAdapter: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('Transient Gemini 502'))
+        .mockResolvedValue({
+          model: 'imagen-3.0-generate-002',
+          mediaUrl: 'https://cdn.example.com/gen-retry.png',
+          mimeType: 'image/png',
+        }),
+    });
+
+    await expect(
+      service.generateGeminiVisual({
+        workspaceId: 'ws1',
+        organizationId: 'org1',
+        prompt: 'Clinic visual retry',
+        format: '1:1',
+        idempotencyKey: 'img-retry-1',
+      })
+    ).rejects.toMatchObject({ statusCode: 502 });
+    expect(await ledger.getBalance('org1')).toBe(15);
+
+    const recovered = await service.generateGeminiVisual({
+      workspaceId: 'ws1',
+      organizationId: 'org1',
+      prompt: 'Clinic visual retry',
+      format: '1:1',
+      idempotencyKey: 'img-retry-1',
+    });
+    expect(recovered.mediaUrl).toBe('https://cdn.example.com/gen-retry.png');
+    expect(recovered.idempotencyKey).toMatch(/^img-retry-1:retry:[0-9a-f-]+$/);
+    expect(await ledger.getBalance('org1')).toBe(10);
+
+    // Repeating with the settled key stays idempotent without charging again.
+    const replayed = await service.generateGeminiVisual({
+      workspaceId: 'ws1',
+      organizationId: 'org1',
+      prompt: 'Clinic visual retry',
+      format: '1:1',
+      idempotencyKey: recovered.idempotencyKey,
+    });
+    expect(replayed.idempotencyKey).toBe(recovered.idempotencyKey);
+    expect(await ledger.getBalance('org1')).toBe(10);
+  });
+
   it('signs tenant-scoped R2 SigV4 PUT URLs, sanitizes filenames, and enforces config/allowlists', () => {
     const ledger = new CreditLedgerService(new InMemoryAtomicCreditStore({ org1: 10 }));
     const unconfigured = new CreativeStudioService({
@@ -462,7 +706,7 @@ describe('CreativeStudioService Gemini visual & R2 SigV4 presigned uploads', () 
     expect(presign.objectKey).toMatch(/^intellivia-saas\/ws_123\/media\/\d+-[0-9a-f-]+-hero-banner\.png$/);
     expect(presign.objectKey).not.toContain('..');
     expect(presign.publicUrl).toBe(`https://media.intelliviaai.com/${presign.objectKey}`);
-    expect(presign.headers).toEqual({ 'Content-Type': 'image/png' });
+    expect(presign.headers).toEqual({ 'Content-Type': 'image/png', 'Content-Length': '4096' });
 
     const parsed = new URL(presign.uploadUrl);
     expect(parsed.host).toBe('acc123456.r2.cloudflarestorage.com');
@@ -470,9 +714,22 @@ describe('CreativeStudioService Gemini visual & R2 SigV4 presigned uploads', () 
     expect(parsed.searchParams.get('X-Amz-Credential')).toBe('R2ACCESSKEY123/20270101/auto/s3/aws4_request');
     expect(parsed.searchParams.get('X-Amz-Date')).toBe('20270101T120000Z');
     expect(parsed.searchParams.get('X-Amz-Expires')).toBe('300');
-    expect(parsed.searchParams.get('X-Amz-SignedHeaders')).toBe('content-type;host');
+    expect(parsed.searchParams.get('X-Amz-SignedHeaders')).toBe('content-length;content-type;host');
     expect(parsed.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
     expect(createHmac('sha256', 'check').digest('hex')).toHaveLength(64);
+
+    for (const unsafeName of ['xss.html', 'payload.svg', 'script.js']) {
+      const safeUpload = configured.createR2PresignedUpload({
+        workspaceId: 'ws_123',
+        filename: unsafeName,
+        contentType: 'image/png',
+        contentLengthBytes: 1024,
+      });
+      const expectedStem = unsafeName.split('.')[0];
+      expect(safeUpload.objectKey).toMatch(new RegExp(`-${expectedStem}\\.png$`));
+      expect(safeUpload.objectKey).not.toMatch(/\.(html|svg|js)$/);
+      expect(safeUpload.headers['Content-Length']).toBe('1024');
+    }
 
     expect(() =>
       configured.createR2PresignedUpload({
@@ -669,6 +926,15 @@ describe('AI Studio Fastify routes & RBAC', () => {
     });
     expect(presignRes.statusCode).toBe(200);
     expect(presignRes.json().objectKey).toContain(`intellivia-saas/${wsId}/media/`);
+    expect(presignRes.json().headers).toEqual({ 'Content-Type': 'image/webp', 'Content-Length': '2048' });
+
+    const missingLenPresign = await app.inject({
+      method: 'POST',
+      url: '/api/v1/media/presign',
+      headers: { authorization: `Bearer ${creatorToken}`, 'x-workspace-id': wsId },
+      payload: { filename: 'clinic.webp', contentType: 'image/webp' },
+    });
+    expect(missingLenPresign.statusCode).toBe(400);
     await app.close();
   });
 });
