@@ -823,4 +823,175 @@ describe('Multi-Touch Attribution BI Engine & Funnel/Conversion Wiring', () => {
     expect(replayTouch.statusCode).toBe(200);
     expect(replayTouch.json().deduped).toBe(true);
   });
+
+  it('recovers missed attribution touchpoints on ConversionsService idempotent retry', async () => {
+    const harness = setupHarness();
+    let failOnce = true;
+    const flakyConversions = new ConversionsService({
+      store: harness.conversionStore,
+      integrationsService: createCompositionTestDeps().deps.integrationsService,
+      getWorkspaceCurrency: async () => 'GBP',
+      enqueueOutbox: async () => ({}),
+      recordAttributionTouchpoint: async (tp) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('Transient attribution store failure');
+        }
+        return harness.attributionService.recordTouchpoint(tp);
+      },
+    });
+
+    const payload = {
+      idempotencyKey: 'retry-conv-1',
+      source: 'api',
+      eventName: 'Purchase',
+      valueMinor: 5000,
+      currency: 'GBP',
+      utmSource: 'meta_ads',
+      utmMedium: 'cpc',
+    };
+
+    await expect(
+      flakyConversions.recordAndQueueConversion(
+        { workspaceId: harness.wsAId, organizationId: harness.orgId },
+        payload
+      )
+    ).rejects.toThrow('Transient attribution store failure');
+
+    // Conversion was persisted, but touchpoint was missed on first attempt
+    expect(await harness.attributionStore.listTouchpoints(harness.wsAId)).toHaveLength(0);
+
+    // Retry with same idempotencyKey returns deduped: true AND recovers the missed touchpoint
+    const retryRes = await flakyConversions.recordAndQueueConversion(
+      { workspaceId: harness.wsAId, organizationId: harness.orgId },
+      payload
+    );
+    expect(retryRes.deduped).toBe(true);
+
+    const recovered = await harness.attributionStore.listTouchpoints(harness.wsAId);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]).toMatchObject({
+      conversionEventId: retryRes.conversion.id,
+      channel: 'meta_ads',
+      isPaid: true,
+    });
+  });
+
+  it('isolates repeat-converting contact journeys so conv2 does not inherit conv1 conversionEventId touchpoints', async () => {
+    const harness = setupHarness();
+    const contactId = new mongoose.Types.ObjectId().toHexString();
+
+    // Shared pre-conversion touchpoint (no conversionEventId)
+    await harness.attributionService.recordTouchpoint({
+      workspaceId: harness.wsAId,
+      organizationId: harness.orgId,
+      touchpointType: 'organic_search',
+      channel: 'seo',
+      contactId,
+      occurredAt: new Date('2027-01-10T09:00:00.000Z'),
+    });
+
+    // Conv1 with its own conversion-terminal touchpoint (google_ads)
+    const conv1 = await harness.conversionsService.recordAndQueueConversion(
+      { workspaceId: harness.wsAId, organizationId: harness.orgId },
+      {
+        idempotencyKey: 'repeat-conv-1',
+        source: 'api',
+        eventName: 'Purchase',
+        eventTimeUnix: Math.floor(new Date('2027-01-10T10:00:00.000Z').getTime() / 1000),
+        valueMinor: 2000,
+        currency: 'GBP',
+        contactId,
+        utmSource: 'google_ads',
+        utmMedium: 'cpc',
+      }
+    );
+
+    // Conv2 later for the same contact with its own conversion-terminal touchpoint (email)
+    const conv2 = await harness.conversionsService.recordAndQueueConversion(
+      { workspaceId: harness.wsAId, organizationId: harness.orgId },
+      {
+        idempotencyKey: 'repeat-conv-2',
+        source: 'api',
+        eventName: 'Purchase',
+        eventTimeUnix: Math.floor(new Date('2027-01-11T10:00:00.000Z').getTime() / 1000),
+        valueMinor: 4000,
+        currency: 'GBP',
+        contactId,
+        utmSource: 'email',
+        utmMedium: 'newsletter',
+      }
+    );
+    expect(conv1.conversion.id).not.toBe(conv2.conversion.id);
+
+    // Linear:
+    // - conv1 (2000) matches [seo, google_ads] -> 1000 each
+    // - conv2 (4000) matches [seo, email] (MUST NOT include google_ads from conv1!) -> 2000 each
+    const summary = await harness.attributionService.getSummary(harness.wsAId, {
+      model: 'linear',
+    });
+    expect(summary.totalRevenueMinor).toBe(6000);
+    const byChannel = Object.fromEntries(
+      summary.channelBreakdown.map((row) => [row.channel, row])
+    );
+    expect(byChannel.seo.attributedRevenueMinor).toBe(3000);
+    expect(byChannel.google_ads.attributedRevenueMinor).toBe(1000);
+    expect(byChannel.email.attributedRevenueMinor).toBe(2000);
+  });
+
+  it('includes spend-only ad and messaging channels in channelBreakdown with 0 revenue and roi -1', async () => {
+    const harness = setupHarness();
+    const campId = new mongoose.Types.ObjectId().toHexString();
+
+    harness.attributionStore.seedAdCampaign({
+      id: campId,
+      workspaceId: harness.wsAId,
+      platform: 'linkedin_ads',
+      currency: 'GBP',
+    });
+    harness.attributionStore.seedAdMetric({
+      workspaceId: harness.wsAId,
+      adCampaignId: campId,
+      platform: 'linkedin_ads',
+      dateKey: '2027-01-15',
+      currency: 'GBP',
+      spendMinor: 1500,
+      conversions: 0,
+      revenueMinor: 0,
+    });
+    harness.attributionStore.seedMessagingLedgerEntry({
+      workspaceId: harness.wsAId,
+      category: 'sms_send',
+      amount: 100,
+      byokBypass: false,
+      status: 'settled',
+      createdAt: new Date('2027-01-15T10:00:00.000Z'),
+    });
+
+    const summary = await harness.attributionService.getSummary(harness.wsAId, {
+      model: 'linear',
+    });
+    expect(summary.totalAdSpendMinor).toBe(1500);
+    expect(summary.totalMessagingSpendMinor).toBe(250);
+    expect(summary.totalRevenueMinor).toBe(0);
+
+    expect(summary.channelBreakdown).toEqual(
+      expect.arrayContaining([
+        {
+          channel: 'linkedin_ads',
+          touches: 0,
+          attributedConversions: 0,
+          attributedRevenueMinor: 0,
+          roi: -1,
+        },
+        {
+          channel: 'sms',
+          touches: 0,
+          attributedConversions: 0,
+          attributedRevenueMinor: 0,
+          roi: -1,
+        },
+      ])
+    );
+  });
 });

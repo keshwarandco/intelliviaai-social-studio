@@ -195,11 +195,7 @@ export class ConversionsService {
       ...(ctx.userId ? { createdByUserId: ctx.userId } : {}),
     });
 
-    if (!inserted) {
-      return { deduped: true, conversion: toPublicConversionEvent(event) };
-    }
-
-    if (targets.length > 0) {
+    if (inserted && targets.length > 0) {
       try {
         await this.enqueueOutbox({
           workspaceId: ctx.workspaceId,
@@ -278,6 +274,6 @@ export class ConversionsService {
       });
     }
 
-    return { deduped: false, conversion: toPublicConversionEvent(event) };
+    return { deduped: !inserted, conversion: toPublicConversionEvent(event) };
   }
 }

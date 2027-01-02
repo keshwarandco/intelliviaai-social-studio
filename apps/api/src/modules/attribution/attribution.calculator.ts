@@ -31,6 +31,9 @@ function buildMatchedTouchpoints(
 ): StoredAttributionTouchpoint[] {
   const convEndOfSecondMs = conv.eventTimeUnix * 1000 + 999;
   return sortedTouchpoints.filter((tp) => {
+    if (tp.conversionEventId && tp.conversionEventId !== conv.id) {
+      return false;
+    }
     if (tp.conversionEventId === conv.id) {
       return true;
     }
@@ -203,6 +206,8 @@ export function computeAttributionSummary(params: {
   const allChannels = new Set<string>([
     ...touchesByChannel.keys(),
     ...revenueByChannel.keys(),
+    ...adSpendByChannel.keys(),
+    ...(!campaignFilter ? messagingCreditsByChannel.keys() : []),
   ]);
 
   const channelBreakdown: AttributionChannelBreakdownItem[] = [...allChannels]
