@@ -232,7 +232,7 @@ export interface FunnelAttributionTouchpointInput {
   workspaceId: string;
   organizationId: string;
   touchpointType: 'funnel_submit' | 'funnel_booking' | 'short_link_click';
-  channel: string;
+  channel?: string;
   occurredAt: Date;
   contactId?: string;
   funnelId?: string;

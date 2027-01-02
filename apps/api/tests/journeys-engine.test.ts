@@ -17,6 +17,7 @@ import {
   validatePublicWebhookUrl,
   type JourneyEvaluationContact,
 } from '../src/modules/journeys/journeys.evaluator.js';
+import { parseDelayMs } from '../src/modules/journeys/journeys.conditions.js';
 import {
   InMemoryJourneysStore,
   JourneysService,
@@ -939,5 +940,11 @@ describe('Task 3: Visual Journey & Drip Automation Engine', () => {
         headers: { 'X-Signature': 'sig-123', 'content-type': 'application/json' },
       })
     );
+  });
+
+  it('parses delayMinutes cleanly and supports defensive minutes fallback in parseDelayMs', () => {
+    expect(parseDelayMs({ delayMinutes: 15 })).toBe(15 * 60_000);
+    expect(parseDelayMs({ minutes: 60 })).toBe(60 * 60_000);
+    expect(parseDelayMs({ delayMinutes: 10, minutes: 60 })).toBe(10 * 60_000);
   });
 });

@@ -71,6 +71,7 @@ export class Phase3ApiClient {
       signal: options.signal,
       onEvent: options.onEvent,
       onError: options.onError,
+      refreshSession: () => this.transport.refreshAccessToken(),
     });
   }
 

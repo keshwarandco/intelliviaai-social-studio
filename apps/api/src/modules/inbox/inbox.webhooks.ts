@@ -16,6 +16,8 @@ import {
 import type { InboxSseHub } from './inbox.sse.js';
 import type { InboxStore } from './inbox.store.js';
 
+const MAX_INBOX_BODY_LENGTH = 100_000;
+
 export interface WebhookRuntimeDeps {
   store: InboxStore;
   sseHub: InboxSseHub;
@@ -120,7 +122,8 @@ export async function processInboundEmailWebhook(
   }
 
   const now = deps.now();
-  const body = payload.textBody?.trim() || stripHtmlTags(payload.htmlBody ?? '');
+  const rawText = payload.textBody?.trim() || stripHtmlTags(payload.htmlBody ?? '');
+  const body = rawText.slice(0, MAX_INBOX_BODY_LENGTH);
   if (!body) {
     throw new InboxError(400, 'Inbound email body is empty', 'EMPTY_BODY');
   }

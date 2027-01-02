@@ -161,7 +161,7 @@ export async function handlePublicFunnelSubmit(
     workspaceId: funnel.workspaceId,
     organizationId: funnel.organizationId,
     touchpointType: 'funnel_submit',
-    channel: parsed.utmSource ?? 'direct',
+    channel: parsed.utmSource?.trim() || undefined,
     occurredAt: deps.now(),
     contactId,
     funnelId: funnel.id,

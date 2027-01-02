@@ -86,6 +86,10 @@ export class InboxService {
     this.now = options.now ?? (() => new Date());
   }
 
+  closeSseHub(): void {
+    this.sseHub.closeAll();
+  }
+
   async listThreads(workspaceId: string, rawFilter: unknown): Promise<PublicInboxThread[]> {
     const filter = ListInboxThreadsQuerySchema.parse(rawFilter ?? {});
     const now = this.now();

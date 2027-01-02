@@ -13,16 +13,24 @@ import {
   type JourneyNodeType,
   type JourneyTrigger,
 } from '@intellivia/shared';
+import { buildDefaultNodeConfig, JourneyNodeEditor } from './journey-node-editor';
 
 export interface JourneyBuilderProps {
   busy: boolean;
   onCreateJourney: (input: JourneyCreateInput) => Promise<boolean>;
 }
 
-const DEFAULT_NODES: JourneyNodeInput[] = [
-  { id: 'trigger-1', type: 'trigger', label: 'Entry Trigger', config: {} },
-  { id: 'step-1', type: 'send_message', label: 'Welcome Email', config: { channel: 'email' } },
-];
+function createDefaultNodes(): JourneyNodeInput[] {
+  return [
+    { id: 'trigger-1', type: 'trigger', label: 'Entry Trigger', config: {} },
+    {
+      id: 'step-1',
+      type: 'send_message',
+      label: 'Welcome Email',
+      config: buildDefaultNodeConfig('send_message'),
+    },
+  ];
+}
 
 const DEFAULT_EDGES: JourneyEdgeInput[] = [{ source: 'trigger-1', target: 'step-1' }];
 
@@ -30,8 +38,9 @@ export function JourneyBuilder({ busy, onCreateJourney }: JourneyBuilderProps) {
   const [name, setName] = useState('');
   const [trigger, setTrigger] = useState<JourneyTrigger>('form.submitted');
   const [exitGoal, setExitGoal] = useState<JourneyExitGoal>('converted');
-  const [nodes, setNodes] = useState<JourneyNodeInput[]>(DEFAULT_NODES);
+  const [nodes, setNodes] = useState<JourneyNodeInput[]>(createDefaultNodes);
   const [edges, setEdges] = useState<JourneyEdgeInput[]>(DEFAULT_EDGES);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>('step-1');
   const [nextNodeType, setNextNodeType] = useState<JourneyNodeType>('delay');
   const [nextNodeLabel, setNextNodeLabel] = useState('');
   const [cycleError, setCycleError] = useState<string | null>(null);
@@ -43,13 +52,20 @@ export function JourneyBuilder({ busy, onCreateJourney }: JourneyBuilderProps) {
       id: newId,
       type: nextNodeType,
       label: nextNodeLabel.trim() || `${nextNodeType} step`,
-      config: nextNodeType === 'delay' ? { minutes: 60 } : {},
+      config: buildDefaultNodeConfig(nextNodeType),
     };
     const nextNodes = [...nodes, newNode];
     const nextEdges = prevId ? [...edges, { source: prevId, target: newId }] : edges;
     setNodes(nextNodes);
     setEdges(nextEdges);
+    setSelectedNodeId(newId);
     setNextNodeLabel('');
+  }
+
+  function handleUpdateNodeConfig(nodeId: string, patch: Record<string, unknown>) {
+    setNodes((prev) =>
+      prev.map((n) => (n.id === nodeId ? { ...n, config: { ...n.config, ...patch } } : n))
+    );
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -70,10 +86,13 @@ export function JourneyBuilder({ busy, onCreateJourney }: JourneyBuilderProps) {
     });
     if (ok) {
       setName('');
-      setNodes(DEFAULT_NODES);
+      setNodes(createDefaultNodes());
       setEdges(DEFAULT_EDGES);
+      setSelectedNodeId('step-1');
     }
   }
+
+  const selectedNode = nodes.find((n) => n.id === selectedNodeId) ?? nodes[nodes.length - 1];
 
   return (
     <form
@@ -180,16 +199,26 @@ export function JourneyBuilder({ busy, onCreateJourney }: JourneyBuilderProps) {
 
       <div className="flex flex-wrap gap-2">
         {nodes.map((node, idx) => (
-          <span
+          <button
             key={node.id}
-            className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-900"
+            type="button"
+            onClick={() => setSelectedNodeId(node.id)}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium ${
+              selectedNode?.id === node.id
+                ? 'border-sky-600 bg-sky-100 text-sky-950'
+                : 'border-sky-200 bg-sky-50 text-sky-900 hover:bg-sky-100'
+            }`}
           >
             <span>
               {idx + 1}. {node.label || node.id} ({node.type})
             </span>
-          </span>
+          </button>
         ))}
       </div>
+
+      {selectedNode ? (
+        <JourneyNodeEditor node={selectedNode} onUpdateConfig={handleUpdateNodeConfig} />
+      ) : null}
 
       <button
         type="submit"

@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import '@testing-library/jest-dom/vitest';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -718,5 +718,312 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
         expect.any(Object)
       )
     );
+  });
+
+  it('handles SSE message.received and thread.note_added events, refreshes expired tokens on 401, and surfaces persistent stream errors', async () => {
+    setupWorkspaceMock('INBOX_AGENT');
+
+    const initialThread = {
+      id: 'thr-1',
+      workspaceId: 'ws-gb',
+      organizationId: 'org-1',
+      contactId: 'cnt-1',
+      contactName: 'Alice Patel',
+      channel: 'whatsapp' as const,
+      externalThreadKey: 'wa-1',
+      replyToAddress: 'reply+tok1@inbound.intelliviaai.com',
+      status: 'OPEN' as const,
+      slaBreached: false,
+      lastMessageAt: '2027-01-02T00:00:00.000Z',
+      lastDirection: 'inbound' as const,
+      unreadCount: 1,
+      messages: [
+        {
+          id: 'msg-1',
+          direction: 'inbound' as const,
+          channel: 'whatsapp' as const,
+          body: 'Initial inquiry',
+          mediaUrls: [],
+          isInternal: false,
+          isAiGenerated: false,
+          mentionedUserIds: [],
+          createdAt: '2027-01-02T00:00:00.000Z',
+        },
+      ],
+      createdAt: '2027-01-02T00:00:00.000Z',
+      updatedAt: '2027-01-02T00:00:00.000Z',
+    };
+
+    const incomingThread = {
+      ...initialThread,
+      contactName: 'Alice Patel',
+      messages: [
+        ...initialThread.messages,
+        {
+          id: 'msg-2',
+          direction: 'inbound' as const,
+          channel: 'whatsapp' as const,
+          body: 'Live webhook message received',
+          mediaUrls: [],
+          isInternal: false,
+          isAiGenerated: false,
+          mentionedUserIds: [],
+          createdAt: '2027-01-02T00:01:00.000Z',
+        },
+      ],
+      lastMessageAt: '2027-01-02T00:01:00.000Z',
+    };
+
+    const brandNewThread = {
+      ...initialThread,
+      id: 'thr-new',
+      contactName: 'Zara Khan',
+      externalThreadKey: 'wa-2',
+      messages: [
+        {
+          id: 'msg-new-1',
+          direction: 'inbound' as const,
+          channel: 'whatsapp' as const,
+          body: 'Brand new thread arrived',
+          mediaUrls: [],
+          isInternal: false,
+          isAiGenerated: false,
+          mentionedUserIds: [],
+          createdAt: '2027-01-02T00:02:00.000Z',
+        },
+      ],
+    };
+
+    const sseFrames = [
+      `event: message.received\ndata: ${JSON.stringify({ thread: incomingThread })}\n\n`,
+      `event: message.received\ndata: ${JSON.stringify({ thread: brandNewThread })}\n\n`,
+      `event: thread.note_added\ndata: ${JSON.stringify({
+        threadId: 'thr-1',
+        note: {
+          id: 'note-live-1',
+          direction: 'internal',
+          channel: 'whatsapp',
+          body: 'Live team note via SSE',
+          mediaUrls: [],
+          isInternal: true,
+          isAiGenerated: false,
+          mentionedUserIds: [],
+          createdAt: '2027-01-02T00:03:00.000Z',
+        },
+      })}\n\n`,
+    ].join('');
+
+    let streamAttempt = 0;
+    const authHeadersSeen: Array<string | null> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/v1/auth/refresh')) {
+          return new Response(JSON.stringify({ accessToken: 'tok-refreshed' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/v1/inbox/stream')) {
+          streamAttempt += 1;
+          authHeadersSeen.push(new Headers(init?.headers).get('Authorization'));
+          if (streamAttempt === 1) {
+            return new Response(JSON.stringify({ error: 'Expired' }), { status: 401 });
+          }
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(sseFrames));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
+        return new Response('{}', { status: 200 });
+      })
+    );
+
+    vi.spyOn(phase3Client, 'listInboxThreads').mockResolvedValue({ threads: [initialThread] });
+
+    render(
+      <WorkspaceProvider>
+        <InboxPage />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText('Live webhook message received')).toBeInTheDocument()
+    );
+    expect(screen.getByText('Live team note via SSE')).toBeInTheDocument();
+    expect(screen.getByText('Zara Khan')).toBeInTheDocument();
+    expect(authHeadersSeen).toEqual(['Bearer tok-phase3', 'Bearer tok-refreshed']);
+
+    // Verify persistent SSE failure surfaces cleanly in UI error banner
+    cleanup();
+    setupWorkspaceMock('INBOX_AGENT');
+    vi.spyOn(phase3Client, 'listInboxThreads').mockResolvedValue({ threads: [initialThread] });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/v1/inbox/stream')) {
+          return new Response(JSON.stringify({ error: 'Stream unavailable' }), { status: 503 });
+        }
+        return new Response('{}', { status: 200 });
+      })
+    );
+
+    render(
+      <WorkspaceProvider>
+        <InboxPage />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText(/SSE stream failed \(503\)/i)).toBeInTheDocument());
+  });
+
+  it('JourneyBuilder emits delayMinutes (not minutes) and allows editing send_message, delay, and webhook configs', async () => {
+    setupWorkspaceMock('MARKETING_MANAGER');
+    const listSpy = vi.spyOn(phase3Client, 'listJourneys').mockResolvedValue({ journeys: [] });
+    const createSpy = vi.spyOn(phase3Client, 'createJourney').mockResolvedValue({
+      journey: {
+        id: 'jrn-custom',
+        workspaceId: 'ws-gb',
+        organizationId: 'org-1',
+        name: 'Edited Nurture',
+        trigger: 'form.submitted',
+        status: 'DRAFT',
+        nodes: [],
+        edges: [],
+        exitGoals: ['converted'],
+        createdAt: '2027-01-02T00:00:00.000Z',
+        updatedAt: '2027-01-02T00:00:00.000Z',
+      },
+    });
+
+    render(
+      <WorkspaceProvider>
+        <JourneysPage />
+      </WorkspaceProvider>
+    );
+
+    await waitFor(() => expect(listSpy).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByLabelText(/Journey Name/i)).toBeInTheDocument());
+
+    fireEvent.change(screen.getByLabelText(/Journey Name/i), {
+      target: { value: 'Edited Nurture' },
+    });
+
+    // Edit default send_message node config
+    fireEvent.change(screen.getByLabelText(/Message Body/i), {
+      target: { value: 'Hello from edited journey step!' },
+    });
+    fireEvent.change(screen.getByLabelText(/Email Subject/i), {
+      target: { value: 'Custom Subject Line' },
+    });
+
+    // Append delay node and verify it uses delayMinutes
+    fireEvent.change(screen.getByLabelText(/Add Step Type/i), { target: { value: 'delay' } });
+    fireEvent.click(screen.getByRole('button', { name: /Append Node/i }));
+    const delayInput = screen.getByLabelText(/Delay Minutes/i) as HTMLInputElement;
+    expect(delayInput.value).toBe('60');
+    fireEvent.change(delayInput, { target: { value: '15' } });
+
+    // Append webhook node and configure URL
+    fireEvent.change(screen.getByLabelText(/Add Step Type/i), { target: { value: 'webhook' } });
+    fireEvent.click(screen.getByRole('button', { name: /Append Node/i }));
+    fireEvent.change(screen.getByLabelText(/Webhook URL/i), {
+      target: { value: 'https://hooks.clinic.example.com/events' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Create Journey/i }));
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    const submitted = createSpy.mock.calls[0]![0];
+    const sendNode = submitted.nodes.find((n) => n.type === 'send_message');
+    const delayNode = submitted.nodes.find((n) => n.type === 'delay');
+    const webhookNode = submitted.nodes.find((n) => n.type === 'webhook');
+
+    expect(sendNode?.config).toEqual(
+      expect.objectContaining({
+        channel: 'email',
+        subject: 'Custom Subject Line',
+        body: 'Hello from edited journey step!',
+      })
+    );
+    expect(delayNode?.config).toEqual({ delayMinutes: 15 });
+    expect(delayNode?.config).not.toHaveProperty('minutes');
+    expect(webhookNode?.config).toEqual(
+      expect.objectContaining({ url: 'https://hooks.clinic.example.com/events' })
+    );
+  });
+
+  it('Service Worker sw.js handles clickUrl, iconUrl, and tag safely on push and notificationclick', async () => {
+    const swSource = readFileSync(path.resolve(process.cwd(), 'public/sw.js'), 'utf8');
+    const listeners = new Map<string, (event: unknown) => void>();
+    const showNotification = vi.fn().mockResolvedValue(undefined);
+    const openWindow = vi.fn().mockResolvedValue(undefined);
+    const mockSelf = {
+      location: { origin: 'https://app.intelliviaai.com' },
+      addEventListener: (name: string, fn: (event: unknown) => void) => {
+        listeners.set(name, fn);
+      },
+      registration: { showNotification },
+      clients: { openWindow },
+    };
+
+    new Function('self', swSource)(mockSelf);
+
+    const pushHandler = listeners.get('push')!;
+    const clickHandler = listeners.get('notificationclick')!;
+    expect(pushHandler).toBeTypeOf('function');
+    expect(clickHandler).toBeTypeOf('function');
+
+    const waitPromises: Promise<unknown>[] = [];
+    pushHandler({
+      data: {
+        json: () => ({
+          title: 'Appointment Confirmed',
+          body: 'Your consultation is tomorrow.',
+          clickUrl: 'https://offers.clinic.example.com/booking/123',
+          iconUrl: 'https://cdn.clinic.example.com/logo.png',
+          tag: 'booking-123',
+        }),
+      },
+      waitUntil: (p: Promise<unknown>) => waitPromises.push(p),
+    });
+
+    expect(showNotification).toHaveBeenCalledWith(
+      'Appointment Confirmed',
+      expect.objectContaining({
+        body: 'Your consultation is tomorrow.',
+        icon: 'https://cdn.clinic.example.com/logo.png',
+        tag: 'booking-123',
+        data: { url: 'https://offers.clinic.example.com/booking/123' },
+      })
+    );
+
+    clickHandler({
+      notification: {
+        close: vi.fn(),
+        data: { url: 'https://offers.clinic.example.com/booking/123' },
+      },
+      waitUntil: (p: Promise<unknown>) => waitPromises.push(p),
+    });
+    expect(openWindow).toHaveBeenCalledWith('https://offers.clinic.example.com/booking/123');
+
+    // Reject unsafe schemes (javascript:, http: cross-origin)
+    clickHandler({
+      notification: {
+        close: vi.fn(),
+        data: { clickUrl: 'javascript:alert(1)' },
+      },
+      waitUntil: (p: Promise<unknown>) => waitPromises.push(p),
+    });
+    expect(openWindow).toHaveBeenLastCalledWith('/');
+    await Promise.all(waitPromises);
   });
 });

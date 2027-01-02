@@ -4,6 +4,7 @@ export interface AuthenticatedSseOptions {
   signal: AbortSignal;
   onEvent: (eventName: string, data: string) => void;
   onError?: (err: unknown) => void;
+  refreshSession?: () => Promise<string | null>;
 }
 
 function dispatchSseBlock(
@@ -29,21 +30,36 @@ function dispatchSseBlock(
 }
 
 /**
- * Streams authenticated Server-Sent Events via fetch() + ReadableStream so
- * Authorization and X-Workspace-Id headers are sent cleanly and aborted on switch.
+ * Streams authenticated Server-Sent Events via fetch() + ReadableStream with
+ * transparent 401 token refresh and workspace-switch abort isolation.
  */
 export function openAuthenticatedSseStream(options: AuthenticatedSseOptions): void {
   void (async () => {
     try {
-      const response = await fetch(options.url, {
+      const requestHeaders = new Headers({
+        Accept: 'text/event-stream',
+        ...options.headers,
+      });
+
+      let response = await fetch(options.url, {
         method: 'GET',
-        headers: {
-          Accept: 'text/event-stream',
-          ...options.headers,
-        },
+        headers: requestHeaders,
         credentials: 'include',
         signal: options.signal,
       });
+
+      if (response.status === 401 && options.refreshSession && !options.signal.aborted) {
+        const refreshed = await options.refreshSession();
+        if (refreshed && !options.signal.aborted) {
+          requestHeaders.set('Authorization', `Bearer ${refreshed}`);
+          response = await fetch(options.url, {
+            method: 'GET',
+            headers: requestHeaders,
+            credentials: 'include',
+            signal: options.signal,
+          });
+        }
+      }
 
       if (!response.ok || !response.body) {
         if (!options.signal.aborted) {

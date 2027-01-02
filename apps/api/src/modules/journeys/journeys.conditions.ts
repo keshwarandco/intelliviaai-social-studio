@@ -102,9 +102,10 @@ export function parseDelayMs(config: Record<string, unknown>): number {
   };
   const explicitMs = num('delayMs');
   if (explicitMs > 0) return explicitMs;
+  const minutes = num('delayMinutes') || num('minutes');
   const totalSeconds =
     num('delaySeconds') +
-    num('delayMinutes') * 60 +
+    minutes * 60 +
     num('delayHours') * 3600 +
     num('delayDays') * 86400;
   return Math.round(totalSeconds * 1000);

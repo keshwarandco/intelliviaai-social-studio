@@ -1,102 +1,36 @@
-import mongoose from 'mongoose';
-import type { DirectChannel } from '@intellivia/shared';
 import { ContactModel } from '../../models/contact.model.js';
 import {
   DeliveryReceiptModel,
   type DeliveryReceiptDoc,
-  type DeliveryReceiptStatus,
 } from '../../models/delivery-receipt.model.js';
 import { WebPushSubscriptionModel } from '../../models/web-push-subscription.model.js';
 import { WorkspaceModel } from '../../models/workspace.model.js';
 import { WorkspaceIntegrationModel } from '../../models/workspace-integration.model.js';
 import { isValidObjectIdValue } from '../../plugins/tenant-plugin.js';
-import {
-  ContactComplianceState,
-  WorkspaceComplianceConfig,
-} from '../compliance/preflight.service.js';
+import type { WorkspaceComplianceConfig } from '../compliance/preflight.service.js';
 import { buildIntegrationVaultAad } from '../integrations/integrations.service.js';
 import { decryptSecrets } from '../integrations/vault-crypto.js';
+import { InMemoryMessagingStore } from './messaging.memory-store.js';
+import {
+  MessagingError,
+  type ContactMessagingTarget,
+  type DeliveryReceiptUpdatePatch,
+  type MessagingStore,
+  type StoredDeliveryReceipt,
+  type WebPushSubscriptionTarget,
+} from './messaging.types.js';
+
+export {
+  InMemoryMessagingStore,
+  MessagingError,
+  type ContactMessagingTarget,
+  type DeliveryReceiptUpdatePatch,
+  type MessagingStore,
+  type StoredDeliveryReceipt,
+  type WebPushSubscriptionTarget,
+};
 
 const VAULT_KEY_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
-
-export class MessagingError extends Error {
-  public readonly statusCode: number;
-  public readonly code?: string;
-
-  constructor(statusCode: number, message: string, code?: string) {
-    super(message);
-    this.name = 'MessagingError';
-    this.statusCode = statusCode;
-    this.code = code;
-    Object.setPrototypeOf(this, new.target.prototype);
-  }
-}
-
-export interface ContactMessagingTarget extends ContactComplianceState {
-  id: string;
-  email?: string;
-  phone?: string;
-}
-
-export interface WebPushSubscriptionTarget {
-  id: string;
-  endpoint: string;
-  keys: {
-    p256dh: string;
-    auth: string;
-  };
-  expirationTime?: number | null;
-}
-
-export interface StoredDeliveryReceipt {
-  id: string;
-  workspaceId: string;
-  organizationId: string;
-  contactId: string;
-  channel: DirectChannel;
-  provider: string;
-  idempotencyKey: string;
-  status: DeliveryReceiptStatus;
-  externalMessageId?: string;
-  errorMessage?: string;
-  errorCode?: string;
-  dltTemplateId?: string;
-  replyToToken?: string;
-  deferUntilUtc?: Date;
-  sentAt?: Date;
-  creditReservationKey?: string;
-  byokBypass: boolean;
-  createdAt: Date;
-  updatedAt: Date;
-}
-
-export type DeliveryReceiptUpdatePatch = Partial<
-  Pick<
-    StoredDeliveryReceipt,
-    'status' | 'errorCode' | 'errorMessage' | 'externalMessageId' | 'sentAt'
-  >
->;
-
-export interface MessagingStore {
-  findContact(workspaceId: string, contactId: string): Promise<ContactMessagingTarget | null>;
-  findActiveWebPushSubscription?(
-    workspaceId: string,
-    contactId: string
-  ): Promise<WebPushSubscriptionTarget | null>;
-  getWorkspaceComplianceConfig(workspaceId: string): Promise<WorkspaceComplianceConfig | null>;
-  findReceiptByIdempotencyKey(
-    workspaceId: string,
-    idempotencyKey: string
-  ): Promise<StoredDeliveryReceipt | null>;
-  createDeliveryReceipt(
-    input: Omit<StoredDeliveryReceipt, 'id' | 'createdAt' | 'updatedAt'>
-  ): Promise<StoredDeliveryReceipt>;
-  updateReceipt(
-    workspaceId: string,
-    receiptId: string,
-    patch: DeliveryReceiptUpdatePatch
-  ): Promise<StoredDeliveryReceipt | null>;
-}
 
 function isMongoDuplicateKeyError(err: unknown): boolean {
   return Boolean(
@@ -220,12 +154,8 @@ export class MongoMessagingStore implements MessagingStore {
         if (!dltEntityId && typeof meta.dltEntityId === 'string' && meta.dltEntityId.trim()) {
           dltEntityId = meta.dltEntityId.trim();
         }
-        if (meta.a2p10dlcApproved === 'true') {
-          a2p10dlcApproved = true;
-        }
-        if (meta.emailDkimVerified === 'true') {
-          emailDkimVerified = true;
-        }
+        if (meta.a2p10dlcApproved === 'true') a2p10dlcApproved = true;
+        if (meta.emailDkimVerified === 'true') emailDkimVerified = true;
         if (!physicalAddress && typeof meta.physicalAddress === 'string' && meta.physicalAddress.trim()) {
           physicalAddress = meta.physicalAddress.trim();
         }
@@ -255,9 +185,7 @@ export class MongoMessagingStore implements MessagingStore {
 
       if (!dltEntityId && isDltProvider && item.authMode === 'platform_managed') {
         const envDlt = this.rawEnv.DLT_ENTITY_ID?.trim();
-        if (envDlt) {
-          dltEntityId = envDlt;
-        }
+        if (envDlt) dltEntityId = envDlt;
       }
     }
 
@@ -309,101 +237,5 @@ export class MongoMessagingStore implements MessagingStore {
       { new: true }
     ).lean();
     return updated ? mapMongoReceipt(updated as LeanReceipt) : null;
-  }
-}
-
-export class InMemoryMessagingStore implements MessagingStore {
-  private readonly contacts = new Map<string, ContactMessagingTarget & { workspaceId: string }>();
-  private readonly webPushSubscriptions = new Map<string, WebPushSubscriptionTarget>();
-  private readonly configs = new Map<string, WorkspaceComplianceConfig>();
-  public readonly receipts: StoredDeliveryReceipt[] = [];
-
-  seedContact(workspaceId: string, contact: ContactMessagingTarget): void {
-    this.contacts.set(`${workspaceId}:${contact.id}`, { ...contact, workspaceId });
-  }
-
-  seedWebPushSubscription(
-    workspaceId: string,
-    contactId: string,
-    sub: WebPushSubscriptionTarget
-  ): void {
-    this.webPushSubscriptions.set(`${workspaceId}:${contactId}`, {
-      ...sub,
-      keys: { ...sub.keys },
-    });
-  }
-
-  seedWorkspaceConfig(workspaceId: string, config: WorkspaceComplianceConfig): void {
-    this.configs.set(workspaceId, { ...config });
-  }
-
-  async findContact(workspaceId: string, contactId: string): Promise<ContactMessagingTarget | null> {
-    const found = this.contacts.get(`${workspaceId}:${contactId}`);
-    return found ? { ...found } : null;
-  }
-
-  async findActiveWebPushSubscription(
-    workspaceId: string,
-    contactId: string
-  ): Promise<WebPushSubscriptionTarget | null> {
-    const found = this.webPushSubscriptions.get(`${workspaceId}:${contactId}`);
-    return found ? { ...found, keys: { ...found.keys } } : null;
-  }
-
-  async getWorkspaceComplianceConfig(workspaceId: string): Promise<WorkspaceComplianceConfig | null> {
-    const found = this.configs.get(workspaceId);
-    return found ? { ...found } : null;
-  }
-
-  async findReceiptByIdempotencyKey(
-    workspaceId: string,
-    idempotencyKey: string
-  ): Promise<StoredDeliveryReceipt | null> {
-    const found = this.receipts.find(
-      (r) => r.workspaceId === workspaceId && r.idempotencyKey === idempotencyKey
-    );
-    return found ? { ...found } : null;
-  }
-
-  async createDeliveryReceipt(
-    input: Omit<StoredDeliveryReceipt, 'id' | 'createdAt' | 'updatedAt'>
-  ): Promise<StoredDeliveryReceipt> {
-    const duplicate = this.receipts.find(
-      (r) => r.workspaceId === input.workspaceId && r.idempotencyKey === input.idempotencyKey
-    );
-    if (duplicate) {
-      throw new MessagingError(
-        409,
-        'Duplicate delivery receipt idempotencyKey',
-        'DUPLICATE_IDEMPOTENCY_KEY'
-      );
-    }
-    const now = new Date();
-    const record: StoredDeliveryReceipt = {
-      ...input,
-      id: new mongoose.Types.ObjectId().toHexString(),
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.receipts.push(record);
-    return { ...record };
-  }
-
-  async updateReceipt(
-    workspaceId: string,
-    receiptId: string,
-    patch: DeliveryReceiptUpdatePatch
-  ): Promise<StoredDeliveryReceipt | null> {
-    const idx = this.receipts.findIndex(
-      (r) => r.workspaceId === workspaceId && r.id === receiptId
-    );
-    if (idx === -1) return null;
-    const updated: StoredDeliveryReceipt = {
-      ...this.receipts[idx],
-      ...patch,
-      updatedAt: new Date(),
-    };
-    this.receipts[idx] = updated;
-    return { ...updated };
   }
 }

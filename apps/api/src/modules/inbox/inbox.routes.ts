@@ -57,8 +57,8 @@ function normalizeHeaders(raw: Record<string, string | string[] | undefined>): R
 }
 
 export function registerInboxRoutes(app: FastifyInstance, options: InboxRoutesOptions): void {
-  app.addHook('onClose', async () => {
-    options.inboxService.sseHub.closeAll();
+  app.addHook('preClose', async () => {
+    options.inboxService.closeSseHub();
   });
 
   app.get(

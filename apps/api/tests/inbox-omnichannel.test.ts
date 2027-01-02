@@ -1134,4 +1134,74 @@ describe('Phase 3 Unified Omnichannel Inbox', () => {
     });
     expect(crossTenantRes.statusCode).toBe(404);
   });
+
+  it('closes hijacked SSE sockets via preClose hook before app.close() waits on open streams', async () => {
+    const ctx = await buildInboxTestApp();
+    const closeSpy = vi.spyOn(ctx.inboxService, 'closeSseHub');
+    const address = await ctx.app.listen({ port: 0, host: '127.0.0.1' });
+
+    const abortController = new AbortController();
+    const response = await fetch(`${address}/api/v1/inbox/stream`, {
+      headers: {
+        authorization: `Bearer ${ctx.tokens.agent}`,
+        'x-workspace-id': ctx.workspaceId,
+      },
+      signal: abortController.signal,
+    });
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    await reader.read();
+    expect(ctx.sseHub.subscriberCount(ctx.workspaceId)).toBe(1);
+
+    // Call app.close() while client has NOT aborted — preClose must close SSE sockets cleanly
+    const closeWithTimeout = Promise.race([
+      ctx.app.close().then(() => 'closed'),
+      new Promise<string>((resolve) => setTimeout(() => resolve('timed_out'), 1500)),
+    ]);
+    const outcome = await closeWithTimeout;
+    expect(outcome).toBe('closed');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(ctx.sseHub.subscriberCount(ctx.workspaceId)).toBe(0);
+    abortController.abort();
+  });
+
+  it('truncates HTML-stripped inbound email body to 100000 chars so huge HTML emails never fail Mongoose validation', async () => {
+    const ctx = await buildInboxTestApp();
+    appsToClose.push(() => ctx.app.close());
+
+    const thread = await ctx.store.createThread({
+      workspaceId: ctx.workspaceId,
+      organizationId: ctx.orgId,
+      contactId: 'contact-1',
+      contactEmail: 'longhtml@customer.test',
+      channel: 'email',
+      externalThreadKey: 'email:longhtml@customer.test',
+      subject: 'Long HTML',
+      lastMessageAt: new Date(),
+      lastDirection: 'outbound',
+      unreadCount: 0,
+    });
+
+    const hugeText = 'a'.repeat(140_000);
+    const rawBody = JSON.stringify({
+      to: `reply+${thread.replyToken}@inbound.intelliviaai.com`,
+      from: 'longhtml@customer.test',
+      subject: 'Re: Long HTML',
+      htmlBody: `<p>${hugeText}</p>`,
+    });
+
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/inbox/webhooks/inbound-email',
+      headers: {
+        'content-type': 'application/json',
+        'x-webhook-signature': signResendHex(rawBody),
+      },
+      payload: rawBody,
+    });
+
+    expect(res.statusCode, res.body).toBe(200);
+    const updated = await ctx.store.findThreadById(ctx.workspaceId, thread.id);
+    expect(updated?.messages[0]?.body.length).toBe(100_000);
+  });
 });

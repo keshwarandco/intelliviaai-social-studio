@@ -77,7 +77,7 @@ export class ApiHttpTransport {
     writeStorage(WORKSPACE_STORAGE_KEY, workspaceId);
   }
 
-  private async refreshAccessToken(): Promise<string | null> {
+  async refreshAccessToken(): Promise<string | null> {
     if (this.refreshPromise) {
       return this.refreshPromise;
     }

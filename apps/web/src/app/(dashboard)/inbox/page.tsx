@@ -9,6 +9,7 @@ import {
   type InboxThreadStatus,
 } from '@intellivia/shared';
 import { phase3Client } from '../../../lib/api-client';
+import { applyInboxSseEvent } from '../../../lib/inbox-sse-events';
 import type { InboxThreadRecord } from '../../../lib/phase3-types';
 import { useWorkspace } from '../../../lib/workspace-context';
 import { RoleGate } from '../../../components/guard/role-gate';
@@ -65,18 +66,13 @@ export default function InboxPage() {
       signal: controller.signal,
       onEvent: (eventName, rawData) => {
         if (controller.signal.aborted || requestId !== activeReqRef.current) return;
-        if (eventName !== 'thread.created' && eventName !== 'thread.updated') return;
-        try {
-          const parsed = JSON.parse(rawData) as { thread?: InboxThreadRecord };
-          if (!parsed.thread || parsed.thread.workspaceId !== activeWorkspace.workspaceId) return;
-          const incoming = parsed.thread;
-          setThreads((prev) => {
-            const exists = prev.some((t) => t.id === incoming.id);
-            return exists ? prev.map((t) => (t.id === incoming.id ? incoming : t)) : [incoming, ...prev];
-          });
-        } catch {
-          // Ignore malformed SSE frames
-        }
+        setThreads((prev) => applyInboxSseEvent(prev, activeWorkspace.workspaceId, eventName, rawData));
+      },
+      onError: (err) => {
+        if (controller.signal.aborted || requestId !== activeReqRef.current) return;
+        setError((prev) =>
+          prev ?? (err instanceof Error ? err.message : 'Live inbox stream disconnected')
+        );
       },
     });
 

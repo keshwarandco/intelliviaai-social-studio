@@ -994,4 +994,92 @@ describe('Multi-Touch Attribution BI Engine & Funnel/Conversion Wiring', () => {
       ])
     );
   });
+
+  it('lets AttributionHelpers classify adCampaignId as paid_ads and shortCode as short_link on funnel submit and booking when utmSource is absent', async () => {
+    const harness = setupHarness();
+    const adCampaignId = new mongoose.Types.ObjectId().toHexString();
+
+    const funnel = await harness.funnelsService.createFunnel({
+      workspaceId: harness.wsAId,
+      organizationId: harness.orgId,
+      rawInput: {
+        name: 'Implant Ad Funnel',
+        slug: 'implant-ad-funnel',
+        blocks: [{ id: 'b1', type: 'hero', props: { headline: 'Implants' } }],
+        status: 'PUBLISHED',
+      },
+    });
+
+    await harness.funnelsService.submitPublicFunnel({
+      slug: funnel.slug,
+      rawInput: {
+        email: 'adlead@example.com',
+        gdprConsent: true,
+        adCampaignId,
+      },
+    });
+
+    await harness.funnelsService.submitPublicFunnel({
+      slug: funnel.slug,
+      rawInput: {
+        email: 'shortlead@example.com',
+        gdprConsent: true,
+        shortCode: 'promo-spring',
+      },
+    });
+
+    const bookService = new FunnelsService({
+      store: new InMemoryFunnelsStore({ defaultWorkspaceCountry: 'GB' }),
+      bookingClient: async () => ({
+        provider: 'cal_com',
+        externalBookingId: 'cal-book-99',
+        status: 'CONFIRMED',
+      }),
+      recordAttributionTouchpoint: (tp) => harness.attributionService.recordTouchpoint(tp),
+      recordConversionEvent: async () => undefined,
+      now: () => new Date('2027-01-15T12:00:01.000Z'),
+    });
+
+    const bookFunnel = await bookService.createFunnel({
+      workspaceId: harness.wsAId,
+      organizationId: harness.orgId,
+      rawInput: {
+        name: 'Booking Ad Funnel',
+        slug: 'booking-ad-funnel',
+        blocks: [{ id: 'b1', type: 'hero', props: { headline: 'Book' } }],
+        status: 'PUBLISHED',
+      },
+    });
+
+    await bookService.bookFunnelAppointment({
+      workspaceId: harness.wsAId,
+      organizationId: harness.orgId,
+      funnelId: bookFunnel.id,
+      rawInput: {
+        provider: 'cal_com',
+        startTime: '2027-01-20T10:00:00.000Z',
+        timezone: 'Europe/London',
+        attendee: { name: 'Booking Lead', email: 'booklead@example.com' },
+        gdprConsent: true,
+        adCampaignId,
+      },
+    });
+
+    const touches = await harness.attributionStore.listTouchpoints(harness.wsAId);
+    const submitAdTouch = touches.find(
+      (t) => t.touchpointType === 'funnel_submit' && t.adCampaignId === adCampaignId
+    );
+    const submitShortTouch = touches.find(
+      (t) => t.touchpointType === 'funnel_submit' && t.shortCode === 'promo-spring'
+    );
+    const bookAdTouch = touches.find(
+      (t) => t.touchpointType === 'funnel_booking' && t.adCampaignId === adCampaignId
+    );
+
+    expect(submitAdTouch?.channel).toBe('paid_ads');
+    expect(submitAdTouch?.isPaid).toBe(true);
+    expect(submitShortTouch?.channel).toBe('short_link');
+    expect(bookAdTouch?.channel).toBe('paid_ads');
+    expect(bookAdTouch?.isPaid).toBe(true);
+  });
 });

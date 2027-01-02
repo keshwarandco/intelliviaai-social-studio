@@ -121,7 +121,7 @@ export async function handleFunnelBooking(
     workspaceId: params.workspaceId,
     organizationId: params.organizationId,
     touchpointType: 'funnel_booking',
-    channel: parsed.utmSource ?? 'direct',
+    channel: parsed.utmSource?.trim() || undefined,
     occurredAt: deps.now(),
     contactId,
     funnelId: funnel.id,

@@ -91,7 +91,7 @@ export interface JourneyEnrollmentRecord {
   journeyId: string;
   contactId: string;
   triggerEvent: string;
-  status: 'ACTIVE' | 'WAITING' | 'COMPLETED' | 'EXITED_GOAL' | 'FAILED';
+  status: 'ACTIVE' | 'WAITING' | 'COMPLETED' | 'EXITED' | 'FAILED';
   currentNodeId?: string;
   stepsExecuted: number;
   visitedNodeIds: string[];
@@ -148,7 +148,7 @@ export interface CustomDomainRecord {
   purpose: CustomDomainPurpose;
   provider: CustomDomainProvider;
   targetFunnelId?: string;
-  status: 'PENDING_DNS' | 'ACTIVE' | 'FAILED';
+  status: 'PENDING_DNS' | 'VERIFYING' | 'ACTIVE' | 'FAILED';
   cnameTarget: string;
   txtVerificationName?: string;
   txtVerificationValue?: string;
