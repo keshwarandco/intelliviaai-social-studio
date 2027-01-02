@@ -84,6 +84,9 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
       { method: 'POST', url: '/api/v1/seo/gbp-reviews/sync' },
       { method: 'GET', url: '/api/v1/attribution/summary' },
       { method: 'POST', url: '/api/v1/attribution/touchpoints' },
+      { method: 'GET', url: '/api/v1/mobile/home-command' },
+      { method: 'POST', url: '/api/v1/mobile/devices/register' },
+      { method: 'POST', url: '/api/v1/mobile/alerts/dispatch' },
       { method: 'POST', url: '/api/v1/compliance/dsar/export' },
       { method: 'GET', url: '/api/leads' },
     ];

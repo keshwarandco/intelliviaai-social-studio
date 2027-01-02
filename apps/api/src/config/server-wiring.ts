@@ -10,7 +10,7 @@ import {
 } from '../modules/conversions/conversions.service.js';
 import { MongoConversionEventStore } from '../modules/conversions/conversions.store.js';
 import { MongoSocialPostStore } from '../modules/social/social-post.store.js';
-import { InboxError, InboxService, MongoInboxStore } from '../modules/inbox/inbox.service.js';
+import { InboxError, InboxService, MongoInboxStore, type TeamInboxPushAlert } from '../modules/inbox/inbox.service.js';
 import type { MessagingService } from '../modules/messaging/messaging.service.js';
 import type { UnifiedAIService } from '../modules/ai-studio/unified-ai.service.js';
 import type { BrandKitService } from '../modules/catalog/brand-kit.service.js';
@@ -300,6 +300,7 @@ export function createInboxService(options: {
   unifiedAIService: Pick<UnifiedAIService, 'generatePostVariations'>;
   brandKitService: Pick<BrandKitService, 'getBrandKit'>;
   subjectService: Pick<SubjectService, 'getSubject'>;
+  notifyTeamPush?: (alert: TeamInboxPushAlert) => Promise<void>;
   fetchImpl?: typeof fetch;
 }): InboxService {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -310,6 +311,7 @@ export function createInboxService(options: {
     unifiedAIService: options.unifiedAIService,
     brandKitService: options.brandKitService,
     subjectService: options.subjectService,
+    notifyTeamPush: options.notifyTeamPush,
     resendWebhookSecret: options.rawEnv.RESEND_INBOUND_WEBHOOK_SECRET,
     metaWebhookSecret: options.rawEnv.META_WEBHOOK_APP_SECRET,
     dispatchSocialReply: async ({ workspaceId, channel, externalThreadKey, body }) => {

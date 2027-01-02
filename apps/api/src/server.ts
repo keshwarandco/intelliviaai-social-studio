@@ -21,6 +21,7 @@ import {
   withTimeout,
   type RedisStatsClient,
 } from './config/server-wiring.js';
+import { createMobilePushService } from './config/server-phase4-wiring.js';
 import { AuthService } from './modules/auth/auth.service.js';
 import { IntegrationsService } from './modules/integrations/integrations.service.js';
 import { CreditLedgerService } from './modules/billing/credit-ledger.service.js';
@@ -104,6 +105,7 @@ export async function startApiServer(
       creditLedger,
       integrationsService,
     });
+    const mobilePushService = createMobilePushService({ rawEnv });
     const inboxService = createInboxService({
       rawEnv,
       integrationsService,
@@ -111,6 +113,7 @@ export async function startApiServer(
       unifiedAIService,
       brandKitService,
       subjectService,
+      notifyTeamPush: (alert) => mobilePushService.notifyInboxTeamAlert(alert),
     });
 
     const app = await buildApiApp({
@@ -185,6 +188,7 @@ export async function startApiServer(
         contactLinkSecret: env.JWT_SECRET,
       }),
       attributionService,
+      mobilePushService,
       legacyService: new LegacyService({
         jwtSecret: env.JWT_SECRET,
         chatResponder: createLegacyChatResponder({ rawEnv, integrationsService }),

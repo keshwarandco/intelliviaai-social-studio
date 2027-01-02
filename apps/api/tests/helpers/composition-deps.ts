@@ -37,6 +37,12 @@ import {
   AttributionService,
   InMemoryAttributionStore,
 } from '../../src/modules/attribution/attribution.service.js';
+import { ExpoPushClient } from '../../src/modules/mobile-push/mobile-push.client.js';
+import { InMemoryMobilePushStore } from '../../src/modules/mobile-push/mobile-push.memory-store.js';
+import {
+  MobilePushService,
+  createStoreBackedHomeCommandReader,
+} from '../../src/modules/mobile-push/mobile-push.service.js';
 import { LegacyService } from '../../src/modules/legacy-bridge/legacy.service.js';
 import { createInMemoryLegacyStore } from '../../src/modules/legacy-bridge/legacy.memory-store.js';
 
@@ -216,8 +222,9 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     store: socialPostStore,
     enqueueOutbox: async () => ({}),
   });
+  const adsStore = new InMemoryAdsStore();
   const adsService = new AdsService({
-    store: new InMemoryAdsStore(),
+    store: adsStore,
     socialPostStore,
     integrationsService,
     enqueueOutbox: async () => ({}),
@@ -242,12 +249,23 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     integrationsService,
     enqueueOutbox: async () => ({}),
   });
+  const inboxStore = new InMemoryInboxStore();
+  const mobilePushService = new MobilePushService({
+    store: new InMemoryMobilePushStore(),
+    client: new ExpoPushClient(),
+    homeCommandReader: createStoreBackedHomeCommandReader({
+      socialPostStore,
+      inboxStore,
+      adsStore,
+    }),
+  });
   const inboxService = new InboxService({
-    store: new InMemoryInboxStore(),
+    store: inboxStore,
     messagingService,
     unifiedAIService,
     brandKitService,
     subjectService,
+    notifyTeamPush: (alert) => mobilePushService.notifyInboxTeamAlert(alert),
   });
   const journeysService = new JourneysService({
     store: new InMemoryJourneysStore(),
@@ -312,6 +330,7 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     funnelsService,
     seoService,
     attributionService,
+    mobilePushService,
     legacyService,
     ...overrides,
   };

@@ -41,6 +41,8 @@ import { registerSeoRoutes } from './modules/seo/seo.routes.js';
 import type { SeoService } from './modules/seo/seo.service.js';
 import { registerAttributionRoutes } from './modules/attribution/attribution.routes.js';
 import type { AttributionService } from './modules/attribution/attribution.service.js';
+import { registerMobilePushRoutes } from './modules/mobile-push/mobile-push.routes.js';
+import type { MobilePushService } from './modules/mobile-push/mobile-push.service.js';
 import { registerLegacyRoutes } from './modules/legacy-bridge/legacy.routes.js';
 import type { LegacyService } from './modules/legacy-bridge/legacy.service.js';
 
@@ -80,6 +82,7 @@ export interface ApiAppDeps {
   funnelsService?: FunnelsService;
   seoService?: SeoService;
   attributionService?: AttributionService;
+  mobilePushService?: MobilePushService;
   legacyService: LegacyService;
 }
 
@@ -207,6 +210,12 @@ export async function buildApiApp(deps: ApiAppDeps): Promise<FastifyInstance> {
   if (deps.attributionService) {
     registerAttributionRoutes(app, {
       attributionService: deps.attributionService,
+    });
+  }
+
+  if (deps.mobilePushService) {
+    registerMobilePushRoutes(app, {
+      mobilePushService: deps.mobilePushService,
     });
   }
 
