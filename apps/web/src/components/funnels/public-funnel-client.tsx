@@ -3,20 +3,31 @@
 import React, { useEffect, useState } from 'react';
 import { phase3Client } from '../../lib/api-client';
 import type { PublicFunnelSubmitResponse, PublicFunnelView } from '../../lib/phase3-types';
+import {
+  isBrowserWebPushAvailable,
+  subscribeBrowserWebPush,
+} from '../../lib/web-push-browser';
+import { TurnstileWidget } from './turnstile-widget';
 
 export interface PublicFunnelClientProps {
   slug: string;
+  turnstileSiteKey?: string;
+  vapidPublicKey?: string;
 }
 
-export function PublicFunnelClient({ slug }: PublicFunnelClientProps) {
+export function PublicFunnelClient({
+  slug,
+  turnstileSiteKey,
+  vapidPublicKey,
+}: PublicFunnelClientProps) {
   const [funnel, setFunnel] = useState<PublicFunnelView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [email, setEmail] = useState('');
   const [firstName, setFirstName] = useState('');
-  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [gdprConsent, setGdprConsent] = useState(false);
-  const [cookieAccepted, setCookieAccepted] = useState(false);
+  const [cookieChoice, setCookieChoice] = useState<'pending' | 'essential' | 'all'>('pending');
   const [submitting, setSubmitting] = useState(false);
   const [submitResult, setSubmitResult] = useState<PublicFunnelSubmitResponse | null>(null);
   const [pushStatus, setPushStatus] = useState<string | null>(null);
@@ -52,6 +63,10 @@ export function PublicFunnelClient({ slug }: PublicFunnelClientProps) {
       setError('Explicit GDPR consent is required before submitting.');
       return;
     }
+    if (funnel?.turnstileEnabled && !turnstileToken) {
+      setError('Please complete bot verification before submitting.');
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
@@ -59,9 +74,7 @@ export function PublicFunnelClient({ slug }: PublicFunnelClientProps) {
         email: email.trim(),
         ...(firstName.trim() ? { firstName: firstName.trim() } : {}),
         gdprConsent: true,
-        ...(funnel?.turnstileEnabled && turnstileToken.trim()
-          ? { turnstileToken: turnstileToken.trim() }
-          : {}),
+        ...(funnel?.turnstileEnabled && turnstileToken ? { turnstileToken } : {}),
       });
       setSubmitResult(res);
     } catch (err) {
@@ -75,13 +88,12 @@ export function PublicFunnelClient({ slug }: PublicFunnelClientProps) {
     if (!submitResult?.webPushContactToken) return;
     setPushStatus(null);
     try {
+      const sub = await subscribeBrowserWebPush(vapidPublicKey);
       await phase3Client.subscribeWebPush(
         {
-          endpoint: 'https://push.intelliviaai.com/subscriptions/browser-demo',
-          keys: {
-            p256dh: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM',
-            auth: 'tBHItJI5svbpez7KI4CCXg',
-          },
+          endpoint: sub.endpoint,
+          keys: sub.keys,
+          expirationTime: sub.expirationTime,
           funnelId: submitResult.funnelId,
           contactId: submitResult.contactId,
           consentGranted: true,
@@ -120,6 +132,7 @@ export function PublicFunnelClient({ slug }: PublicFunnelClientProps) {
     typeof heroBlock?.props.subheadline === 'string' ? heroBlock.props.subheadline : null;
   const ctaLabel =
     typeof formBlock?.props.ctaLabel === 'string' ? formBlock.props.ctaLabel : 'Submit Request';
+  const pushAvailability = isBrowserWebPushAvailable(vapidPublicKey);
 
   return (
     <main className="mx-auto min-h-screen max-w-2xl space-y-6 px-4 py-10">
@@ -137,16 +150,22 @@ export function PublicFunnelClient({ slug }: PublicFunnelClientProps) {
           <div className="mt-6 space-y-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-950">
             <p className="font-semibold">Thank you! Your request has been received.</p>
             {submitResult.webPushContactToken ? (
-              <div>
-                <button
-                  type="button"
-                  onClick={() => void handleWebPushOptIn()}
-                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
-                >
-                  Enable Browser Push Alerts
-                </button>
-                {pushStatus ? <p className="mt-1 text-xs">{pushStatus}</p> : null}
-              </div>
+              pushAvailability.available ? (
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => void handleWebPushOptIn()}
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                  >
+                    Enable Browser Push Alerts
+                  </button>
+                  {pushStatus ? <p className="mt-1 text-xs">{pushStatus}</p> : null}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-700">
+                  {pushAvailability.reason}
+                </p>
+              )
             ) : null}
           </div>
         ) : (
@@ -179,19 +198,7 @@ export function PublicFunnelClient({ slug }: PublicFunnelClientProps) {
             </div>
 
             {funnel.turnstileEnabled ? (
-              <div>
-                <label htmlFor="funnel-turnstile" className="block text-xs font-medium text-slate-700">
-                  Turnstile Token
-                </label>
-                <input
-                  id="funnel-turnstile"
-                  type="text"
-                  value={turnstileToken}
-                  onChange={(e) => setTurnstileToken(e.target.value)}
-                  placeholder="Cloudflare Turnstile verification token"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
-                />
-              </div>
+              <TurnstileWidget siteKey={turnstileSiteKey} onTokenChange={setTurnstileToken} />
             ) : null}
 
             <label className="flex items-start gap-2 text-xs text-slate-700">
@@ -217,24 +224,30 @@ export function PublicFunnelClient({ slug }: PublicFunnelClientProps) {
         )}
       </section>
 
-      {!cookieAccepted ? (
+      {cookieChoice === 'pending' ? (
         <aside className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-900 p-4 text-xs text-slate-100">
           <div>
             <p className="font-semibold">GDPR & Cookie Consent</p>
             <p className="text-slate-300">
-              Essential analytics and conversion attribution cookies remain off until you consent.
+              Non-essential analytics cookies remain disabled unless you opt in.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setCookieAccepted(true);
-              setGdprConsent(true);
-            }}
-            className="rounded-md bg-sky-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-sky-400"
-          >
-            Accept Essential & Analytics
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setCookieChoice('essential')}
+              className="rounded-md border border-slate-600 px-3 py-1.5 font-semibold text-slate-200 hover:bg-slate-800"
+            >
+              Essential Only
+            </button>
+            <button
+              type="button"
+              onClick={() => setCookieChoice('all')}
+              className="rounded-md bg-sky-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-sky-400"
+            >
+              Accept Essential & Analytics
+            </button>
+          </div>
         </aside>
       ) : null}
     </main>

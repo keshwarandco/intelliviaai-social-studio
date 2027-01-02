@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import Link from 'next/link';
 import {
   roleHasPermission,
   type CustomDomainCreateInput,
@@ -15,16 +14,13 @@ import type {
 import { useWorkspace } from '../../../lib/workspace-context';
 import { RoleGate } from '../../../components/guard/role-gate';
 import { DomainsPanel } from '../../../components/funnels/domains-panel';
+import { FunnelsShortlinksPanel } from '../../../components/funnels/funnels-shortlinks-panel';
 
 export default function FunnelsPage() {
   const { activeWorkspace, authenticated } = useWorkspace();
   const [funnels, setFunnels] = useState<FunnelRecord[]>([]);
   const [shortLinks, setShortLinks] = useState<ShortLinkRecord[]>([]);
   const [domains, setDomains] = useState<CustomDomainRecord[]>([]);
-  const [funnelName, setFunnelName] = useState('');
-  const [funnelSlug, setFunnelSlug] = useState('');
-  const [linkDest, setLinkDest] = useState('');
-  const [linkSource, setLinkSource] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -39,6 +35,7 @@ export default function FunnelsPage() {
     setFunnels([]);
     setShortLinks([]);
     setDomains([]);
+    setBusy(false);
     setFeedback(null);
     setError(null);
 
@@ -65,83 +62,95 @@ export default function FunnelsPage() {
     return () => controller.abort();
   }, [authenticated, canRead, activeWorkspace.workspaceId]);
 
-  async function handleCreateFunnel(e: React.FormEvent) {
-    e.preventDefault();
-    if (!funnelName.trim() || !funnelSlug.trim()) return;
+  async function handleCreateFunnel(name: string, slug: string): Promise<boolean> {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     setFeedback(null);
     try {
       const res = await phase3Client.createFunnel({
-        name: funnelName.trim(),
-        slug: funnelSlug.trim().toLowerCase(),
+        name,
+        slug,
         status: 'PUBLISHED',
         turnstileEnabled: true,
         gdprConsentRequired: true,
         blocks: [
-          { id: 'hero-1', type: 'hero', props: { headline: funnelName.trim() } },
+          { id: 'hero-1', type: 'hero', props: { headline: name } },
           { id: 'form-1', type: 'lead_form', props: { ctaLabel: 'Submit Inquiry' } },
         ],
       });
+      if (activeReqRef.current !== reqSeq) return false;
       setFunnels((prev) => [res.funnel, ...prev]);
-      setFunnelName('');
-      setFunnelSlug('');
       setFeedback(`Published funnel /go/${res.funnel.slug}.`);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Funnel creation failed');
+      if (activeReqRef.current === reqSeq) {
+        setError(err instanceof Error ? err.message : 'Funnel creation failed');
+      }
+      return false;
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
-  async function handleCreateShortLink(e: React.FormEvent) {
-    e.preventDefault();
-    if (!linkDest.trim()) return;
+  async function handleCreateShortLink(destinationUrl: string, utmSource: string): Promise<boolean> {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     try {
       const res = await phase3Client.createShortLink({
-        destinationUrl: linkDest.trim(),
-        ...(linkSource.trim() ? { utmSource: linkSource.trim() } : {}),
+        destinationUrl,
+        ...(utmSource ? { utmSource } : {}),
       });
+      if (activeReqRef.current !== reqSeq) return false;
       setShortLinks((prev) => [res.shortLink, ...prev]);
-      setLinkDest('');
-      setLinkSource('');
       setFeedback(`Created tracked short link /r/${res.shortLink.code}.`);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Short link creation failed');
+      if (activeReqRef.current === reqSeq) {
+        setError(err instanceof Error ? err.message : 'Short link creation failed');
+      }
+      return false;
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
   async function handleCreateDomain(input: CustomDomainCreateInput): Promise<boolean> {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     try {
       const res = await phase3Client.createDomain(input);
+      if (activeReqRef.current !== reqSeq) return false;
       setDomains((prev) => [res.domain, ...prev]);
       setFeedback(`Provisioned CNAME ${res.domain.hostname}.`);
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Domain provisioning failed');
+      if (activeReqRef.current === reqSeq) {
+        setError(err instanceof Error ? err.message : 'Domain provisioning failed');
+      }
       return false;
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
   async function handleVerifyDomain(domainId: string) {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     try {
       const res = await phase3Client.verifyDomain(domainId);
+      if (activeReqRef.current !== reqSeq) return;
       setDomains((prev) => prev.map((d) => (d.id === domainId ? res.domain : d)));
       setFeedback(`Domain ${res.domain.hostname} status: ${res.domain.status}.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'DNS verification failed');
+      if (activeReqRef.current === reqSeq) {
+        setError(err instanceof Error ? err.message : 'DNS verification failed');
+      }
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
@@ -174,107 +183,15 @@ export default function FunnelsPage() {
           </div>
         }
       >
-        <div className="grid gap-6 lg:grid-cols-2">
-          <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-            <h2 className="text-base font-semibold text-slate-900">Landing Funnels</h2>
-            {canManage ? (
-              <form onSubmit={handleCreateFunnel} className="grid gap-2 sm:grid-cols-3">
-                <input
-                  aria-label="Funnel Name"
-                  type="text"
-                  value={funnelName}
-                  onChange={(e) => setFunnelName(e.target.value)}
-                  placeholder="Spring Offer"
-                  className="rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
-                />
-                <input
-                  aria-label="Funnel Slug"
-                  type="text"
-                  value={funnelSlug}
-                  onChange={(e) => setFunnelSlug(e.target.value)}
-                  placeholder="spring-offer"
-                  className="rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
-                />
-                <button
-                  type="submit"
-                  disabled={busy || !funnelName.trim() || !funnelSlug.trim()}
-                  className="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                >
-                  Create Funnel
-                </button>
-              </form>
-            ) : null}
-
-            <div className="space-y-2">
-              {funnels.map((funnel) => (
-                <div
-                  key={funnel.id}
-                  className="flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-xs"
-                >
-                  <div>
-                    <span className="font-semibold text-slate-900">{funnel.name}</span>
-                    <p className="text-slate-500">
-                      /go/{funnel.slug} · {funnel.status} · Leads: {funnel.submissionsCount} · Bookings:{' '}
-                      {funnel.bookingsCount}
-                    </p>
-                  </div>
-                  <Link
-                    href={`/go/${funnel.slug}`}
-                    className="rounded border border-slate-300 px-2 py-1 font-medium text-sky-700 hover:bg-slate-50"
-                  >
-                    Open Public
-                  </Link>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-            <h2 className="text-base font-semibold text-slate-900">UTM Short Links</h2>
-            {canManage ? (
-              <form onSubmit={handleCreateShortLink} className="grid gap-2 sm:grid-cols-3">
-                <input
-                  aria-label="Destination URL"
-                  type="url"
-                  value={linkDest}
-                  onChange={(e) => setLinkDest(e.target.value)}
-                  placeholder="https://example.com/offer"
-                  className="rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
-                />
-                <input
-                  aria-label="UTM Source"
-                  type="text"
-                  value={linkSource}
-                  onChange={(e) => setLinkSource(e.target.value)}
-                  placeholder="instagram"
-                  className="rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
-                />
-                <button
-                  type="submit"
-                  disabled={busy || !linkDest.trim()}
-                  className="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-                >
-                  Create Short Link
-                </button>
-              </form>
-            ) : null}
-
-            <div className="space-y-2">
-              {shortLinks.map((link) => (
-                <div
-                  key={link.id}
-                  className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-700"
-                >
-                  <div className="flex items-center justify-between font-semibold text-slate-900">
-                    <span>/r/{link.code}</span>
-                    <span>{link.clicksCount} clicks</span>
-                  </div>
-                  <p className="truncate text-slate-500">{link.destinationUrl}</p>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
+        <FunnelsShortlinksPanel
+          key={`fl-${activeWorkspace.workspaceId}`}
+          funnels={funnels}
+          shortLinks={shortLinks}
+          canManage={canManage}
+          busy={busy}
+          onCreateFunnel={handleCreateFunnel}
+          onCreateShortLink={handleCreateShortLink}
+        />
 
         <DomainsPanel
           key={activeWorkspace.workspaceId}

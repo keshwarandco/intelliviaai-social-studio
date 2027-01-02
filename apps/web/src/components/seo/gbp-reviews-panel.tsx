@@ -90,12 +90,16 @@ export function GbpReviewsPanel({
                       aria-label={`Reply for ${rev.reviewerName}`}
                       rows={2}
                       value={replyText}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const value = e.target.value;
                         setDrafts((prev) => ({
                           ...prev,
-                          [rev.id]: { text: e.target.value, isAi: false },
-                        }))
-                      }
+                          [rev.id]: {
+                            text: value,
+                            isAi: value.trim() ? isAi : false,
+                          },
+                        }));
+                      }}
                       placeholder="Write or generate an AI response..."
                       className="w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
                     />

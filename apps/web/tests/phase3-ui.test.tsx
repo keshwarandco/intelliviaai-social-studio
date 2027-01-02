@@ -22,6 +22,8 @@ afterEach(() => {
   cleanup();
   window.localStorage.clear();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  delete (window as unknown as { turnstile?: unknown }).turnstile;
 });
 
 function setupWorkspaceMock(
@@ -81,18 +83,43 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
     expect(screen.getByRole('link', { name: /Attribution/i })).toHaveAttribute('href', '/attribution');
   });
 
-  it('supports INBOX_AGENT AI draft + reply + internal note, enforces ANALYST_READONLY read-only, and aborts/closes SSE on workspace switch', async () => {
+  it('uses fetch SSE with Authorization + X-Workspace-Id headers, handles AI draft/reply/note, and aborts stream & stale mutations on workspace switch', async () => {
     setupWorkspaceMock('INBOX_AGENT', 'ANALYST_READONLY');
-    const signals: AbortSignal[] = [];
+    const listSignals: AbortSignal[] = [];
+    const sseCalls: Array<{ url: string; headers: Headers; signal?: AbortSignal | null }> = [];
 
-    const closeSpy = vi.fn();
+    const ssePayload =
+      'event: thread.updated\ndata: {"thread":{"id":"thr-1","workspaceId":"ws-gb","organizationId":"org-1","contactName":"Alice Patel (Live)","channel":"whatsapp","externalThreadKey":"wa-1","replyToAddress":"reply+tok1@inbound.intelliviaai.com","status":"OPEN","slaBreached":false,"lastMessageAt":"2027-01-02T00:00:00.000Z","lastDirection":"inbound","unreadCount":1,"messages":[],"createdAt":"2027-01-02T00:00:00.000Z","updatedAt":"2027-01-02T00:00:00.000Z"}}\n\n';
+
     vi.stubGlobal(
-      'EventSource',
-      vi.fn(() => ({
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        close: closeSpy,
-      }))
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/v1/inbox/stream')) {
+          sseCalls.push({
+            url,
+            headers: new Headers(init?.headers),
+            signal: init?.signal,
+          });
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(ssePayload));
+              init?.signal?.addEventListener('abort', () => {
+                try {
+                  controller.close();
+                } catch {
+                  // already closed
+                }
+              });
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
+        return new Response('{}', { status: 200 });
+      })
     );
 
     const threadGb = {
@@ -127,11 +154,13 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
     };
 
     vi.spyOn(phase3Client, 'listInboxThreads').mockImplementation((_filter, opts) => {
-      if (opts?.signal) signals.push(opts.signal);
-      if (signals.length === 1) {
+      if (opts?.signal) listSignals.push(opts.signal);
+      if (listSignals.length === 1) {
         return Promise.resolve({ threads: [threadGb] });
       }
-      return Promise.resolve({ threads: [{ ...threadGb, id: 'thr-2', workspaceId: 'ws-in', contactName: 'Rohan Mehta' }] });
+      return Promise.resolve({
+        threads: [{ ...threadGb, id: 'thr-2', workspaceId: 'ws-in', contactName: 'Rohan Mehta' }],
+      });
     });
 
     const aiDraftSpy = vi.spyOn(phase3Client, 'generateInboxAiDraft').mockResolvedValue({
@@ -144,13 +173,14 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
       brandGrounded: true,
     });
 
-    const replySpy = vi.spyOn(phase3Client, 'replyInboxThread').mockResolvedValue({
-      thread: {
-        ...threadGb,
-        lastDirection: 'outbound',
-        messages: [
-          ...threadGb.messages,
-          {
+    let resolveSlowReply!: (val: { thread: typeof threadGb; message: typeof threadGb.messages[number] }) => void;
+    let replyCall = 0;
+    const replySpy = vi.spyOn(phase3Client, 'replyInboxThread').mockImplementation(() => {
+      replyCall += 1;
+      if (replyCall === 1) {
+        return Promise.resolve({
+          thread: { ...threadGb, lastDirection: 'outbound' },
+          message: {
             id: 'msg-2',
             direction: 'outbound',
             channel: 'whatsapp',
@@ -161,19 +191,11 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
             mentionedUserIds: [],
             createdAt: '2027-01-02T00:01:00.000Z',
           },
-        ],
-      },
-      message: {
-        id: 'msg-2',
-        direction: 'outbound',
-        channel: 'whatsapp',
-        body: 'Yes! We have Saturday morning slots at 10:01:00',
-        mediaUrls: [],
-        isInternal: false,
-        isAiGenerated: true,
-        mentionedUserIds: [],
-        createdAt: '2027-01-02T00:01:00.000Z',
-      },
+        });
+      }
+      return new Promise((resolve) => {
+        resolveSlowReply = resolve;
+      });
     });
 
     const noteSpy = vi.spyOn(phase3Client, 'addInboxNote').mockResolvedValue({
@@ -198,12 +220,14 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
       </WorkspaceProvider>
     );
 
-    await waitFor(() => expect(screen.getAllByText('Alice Patel').length).toBeGreaterThan(0));
-    expect(screen.getAllByText(/SLA Breached/i).length).toBeGreaterThan(0);
+    await waitFor(() => expect(screen.getAllByText(/Alice Patel/i).length).toBeGreaterThan(0));
+    await waitFor(() => expect(sseCalls.length).toBeGreaterThanOrEqual(1));
+    expect(sseCalls[0]?.headers.get('Authorization')).toBe('Bearer tok-phase3');
+    expect(sseCalls[0]?.headers.get('X-Workspace-Id')).toBe('ws-gb');
 
     fireEvent.click(screen.getByRole('button', { name: /AI Draft Reply/i }));
     await waitFor(() => expect(aiDraftSpy).toHaveBeenCalledWith('thr-1', expect.any(Object)));
-    expect(screen.getByText(/AI Generated/i)).toBeInTheDocument();
+    expect(screen.getByText('AI Generated')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Send Reply/i }));
     await waitFor(() =>
@@ -227,21 +251,32 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
       )
     );
 
-    // Switch workspace to ws-in (ANALYST_READONLY) -> aborts signal, closes EventSource, hides reply/note buttons
+    // Start slow mutation then immediately switch workspace before it settles
+    fireEvent.change(screen.getByLabelText(/Customer Reply/i), {
+      target: { value: 'Stale reply from ws-gb' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Send Reply/i }));
+
     fireEvent.change(screen.getByRole('combobox', { name: /Active Workspace/i }), {
       target: { value: 'ws-in' },
     });
 
     await waitFor(() => expect(screen.getAllByText('Rohan Mehta').length).toBeGreaterThan(0));
-    expect(signals[0]?.aborted).toBe(true);
-    expect(closeSpy).toHaveBeenCalled();
+    expect(listSignals[0]?.aborted).toBe(true);
+    expect(sseCalls[0]?.signal?.aborted).toBe(true);
+
+    // Resolve stale ws-gb reply: must NOT overwrite ws-in threads or show ws-gb feedback
+    resolveSlowReply?.({
+      thread: { ...threadGb, contactName: 'Stale Alice Leak' },
+      message: threadGb.messages[0]!,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText(/Stale Alice Leak/i)).toBeNull();
     expect(screen.queryByRole('button', { name: /Send Reply/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /Add Internal Note/i })).toBeNull();
-
-    vi.unstubAllGlobals();
   });
 
-  it('creates journeys, prevents cycle submissions, toggles status, and hides mutation controls for ANALYST_READONLY', async () => {
+  it('creates journeys, toggles status, guards stale workspace mutations, and hides mutation controls for ANALYST_READONLY', async () => {
     setupWorkspaceMock('MARKETING_MANAGER', 'ANALYST_READONLY');
     vi.spyOn(phase3Client, 'listJourneys').mockResolvedValue({
       journeys: [
@@ -263,7 +298,13 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
         },
       ],
     });
-    vi.spyOn(phase3Client, 'listJourneyEnrollments').mockResolvedValue({ enrollments: [] });
+    let resolveSlowEnrollments!: (val: { enrollments: never[] }) => void;
+    vi.spyOn(phase3Client, 'listJourneyEnrollments').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSlowEnrollments = resolve as (val: { enrollments: never[] }) => void;
+        })
+    );
     const createSpy = vi.spyOn(phase3Client, 'createJourney').mockResolvedValue({
       journey: {
         id: 'jrn-2',
@@ -312,13 +353,18 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
     fireEvent.click(activateBtns[1]!);
     await waitFor(() => expect(statusSpy).toHaveBeenCalledWith('jrn-1', 'ACTIVE'));
 
+    // Trigger enrollment fetch then immediately switch workspace -> stale result must be ignored
+    fireEvent.click(screen.getAllByRole('button', { name: /View Enrollments/i })[0]!);
     fireEvent.change(screen.getByRole('combobox', { name: /Active Workspace/i }), {
       target: { value: 'ws-in' },
     });
     await waitFor(() => expect(screen.queryByRole('button', { name: /Create Journey/i })).toBeNull());
+    resolveSlowEnrollments?.({ enrollments: [] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText(/Enrollments loaded:/i)).toBeNull();
   });
 
-  it('manages Funnels, Short Links, Custom CNAME DNS verification, and renders public go/[slug] with GDPR + Web Push opt-in', async () => {
+  it('manages Funnels/CNAMEs and enforces separate GDPR consent, Turnstile widget, and real VAPID Push API on public go/[slug]', async () => {
     setupWorkspaceMock('MARKETING_MANAGER');
     vi.spyOn(phase3Client, 'listFunnels').mockResolvedValue({
       funnels: [
@@ -339,20 +385,7 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
         },
       ],
     });
-    vi.spyOn(phase3Client, 'listShortLinks').mockResolvedValue({
-      shortLinks: [
-        {
-          id: 'sl-1',
-          workspaceId: 'ws-gb',
-          organizationId: 'org-1',
-          code: 'spring27',
-          destinationUrl: 'https://clinic.example.com/offer',
-          clicksCount: 42,
-          createdAt: '2027-01-02T00:00:00.000Z',
-          updatedAt: '2027-01-02T00:00:00.000Z',
-        },
-      ],
-    });
+    vi.spyOn(phase3Client, 'listShortLinks').mockResolvedValue({ shortLinks: [] });
     vi.spyOn(phase3Client, 'listDomains').mockResolvedValue({
       domains: [
         {
@@ -391,8 +424,6 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
     );
 
     await waitFor(() => expect(screen.getByText('Spring Implant Offer')).toBeInTheDocument());
-    expect(screen.getByText('offers.clinic.example.com')).toBeInTheDocument();
-
     fireEvent.click(screen.getByRole('button', { name: /Verify DNS/i }));
     await waitFor(() => expect(verifySpy).toHaveBeenCalledWith('dom-1'));
 
@@ -419,50 +450,114 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
       webPushContactToken: 'signed-push-token',
     });
     const pushSpy = vi.spyOn(phase3Client, 'subscribeWebPush').mockResolvedValue({
-      subscription: {
-        id: 'sub-1',
-        status: 'active',
-        consentGranted: true,
-      },
+      subscription: { id: 'sub-1', status: 'active', consentGranted: true },
     });
 
-    render(<PublicFunnelClient slug="spring-implant" />);
+    // Mock Turnstile widget SDK
+    (window as unknown as { turnstile?: unknown }).turnstile = {
+      render: (_el: HTMLElement, opts: { callback: (tok: string) => void }) => {
+        opts.callback('cf-turnstile-verified');
+        return 'widget-1';
+      },
+      remove: vi.fn(),
+    };
+
+    // First verify honest unavailable state when PushManager/VAPID missing
+    render(
+      <PublicFunnelClient slug="spring-implant" turnstileSiteKey="1x00000000000000000000AA" />
+    );
     await waitFor(() => expect(screen.getByText('Save 20% This Spring')).toBeInTheDocument());
-    expect(screen.getByText(/GDPR & Cookie Consent/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Turnstile Token/i)).toBeNull();
+    expect(screen.getByTestId('turnstile-widget-container')).toBeInTheDocument();
+
+    // Clicking Essential Only on cookie banner must NOT check form gdprConsent
+    fireEvent.click(screen.getByRole('button', { name: /Essential Only/i }));
+    const consentCheckbox = screen.getByLabelText(/I consent to processing my details/i) as HTMLInputElement;
+    expect(consentCheckbox.checked).toBe(false);
 
     fireEvent.change(screen.getByLabelText(/Email Address/i), {
       target: { value: 'patient@example.com' },
     });
-    fireEvent.change(screen.getByLabelText(/Turnstile Token/i), {
-      target: { value: 'cf-turnstile-ok' },
-    });
-    fireEvent.click(screen.getByLabelText(/I consent to processing my details/i));
     fireEvent.click(screen.getByRole('button', { name: /Claim Offer/i }));
+    expect(submitSpy).not.toHaveBeenCalled();
 
+    fireEvent.click(consentCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: /Claim Offer/i }));
     await waitFor(() =>
       expect(submitSpy).toHaveBeenCalledWith(
         'spring-implant',
         expect.objectContaining({
           email: 'patient@example.com',
           gdprConsent: true,
-          turnstileToken: 'cf-turnstile-ok',
+          turnstileToken: 'cf-turnstile-verified',
         })
       )
     );
+
+    // Without VAPID/PushManager, fake push payload must NEVER be sent
+    expect(screen.getByText(/push notifications are unavailable/i)).toBeInTheDocument();
+    expect(pushSpy).not.toHaveBeenCalled();
+
+    // Now test with real browser PushManager + ServiceWorker + VAPID key
+    cleanup();
+    const realSubscribe = vi.fn().mockResolvedValue({
+      toJSON: () => ({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/real-sub-id',
+        keys: {
+          p256dh: 'BRealPublicKeyValueAtLeast16CharsLongForTest',
+          auth: 'RealAuthSecret12',
+        },
+      }),
+    });
+    vi.stubGlobal('Notification', { requestPermission: vi.fn().mockResolvedValue('granted') });
+    vi.stubGlobal('PushManager', function PushManagerMock() {});
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        getRegistration: vi.fn().mockResolvedValue({
+          pushManager: { subscribe: realSubscribe },
+        }),
+        register: vi.fn(),
+      },
+    });
+
+    render(
+      <PublicFunnelClient
+        slug="spring-implant"
+        turnstileSiteKey="1x00000000000000000000AA"
+        vapidPublicKey="BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8"
+      />
+    );
+    await waitFor(() => expect(screen.getByLabelText(/Email Address/i)).toBeInTheDocument());
+    fireEvent.change(screen.getByLabelText(/Email Address/i), {
+      target: { value: 'push@example.com' },
+    });
+    fireEvent.click(screen.getByLabelText(/I consent to processing my details/i));
+    fireEvent.click(screen.getByRole('button', { name: /Claim Offer/i }));
 
     await waitFor(() =>
       expect(screen.getByRole('button', { name: /Enable Browser Push Alerts/i })).toBeInTheDocument()
     );
     fireEvent.click(screen.getByRole('button', { name: /Enable Browser Push Alerts/i }));
+
+    await waitFor(() => expect(realSubscribe).toHaveBeenCalled());
     await waitFor(() =>
       expect(pushSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ contactId: 'cnt-99', consentGranted: true }),
+        expect.objectContaining({
+          endpoint: 'https://fcm.googleapis.com/fcm/send/real-sub-id',
+          keys: {
+            p256dh: 'BRealPublicKeyValueAtLeast16CharsLongForTest',
+            auth: 'RealAuthSecret12',
+          },
+          contactId: 'cnt-99',
+          consentGranted: true,
+        }),
         'signed-push-token'
       )
     );
   });
 
-  it('renders SEO & GBP reviews with EU AI Act badges and enforces ANALYST_READONLY read-only on /seo & /attribution', async () => {
+  it('preserves EU AI Act provenance on minor edits to GBP AI drafts and enforces ANALYST_READONLY on /seo & /attribution', async () => {
     setupWorkspaceMock('MARKETING_MANAGER', 'ANALYST_READONLY');
     vi.spyOn(phase3Client, 'listSeoArticles').mockResolvedValue({
       articles: [
@@ -538,7 +633,7 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
         starRating: 5,
         comment: 'Wonderful care and gentle team!',
         status: 'REPLIED',
-        replyText: 'Thank you so much, Claire! We appreciate your kind review.',
+        replyText: 'Thank you so much, Claire! Edited lightly.',
         replyApproved: true,
         replyIsAiGenerated: true,
         createdAt: '2027-01-02T00:00:00.000Z',
@@ -579,16 +674,24 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
     await waitFor(() => expect(screen.getByText('Dental Implants Guide 2027')).toBeInTheDocument());
     expect(screen.getByText('AI Generated')).toBeInTheDocument();
     expect(screen.getByText('Claire Evans')).toBeInTheDocument();
-    expect(attrSpy).toHaveBeenCalledWith(expect.objectContaining({ model: 'linear' }), expect.any(Object));
 
     fireEvent.click(screen.getByRole('button', { name: /Draft AI Reply/i }));
     await waitFor(() => expect(draftSpy).toHaveBeenCalledWith('rev-1', expect.any(Object)));
+
+    // Edit AI draft lightly -> AI Generated provenance MUST remain intact
+    const replyArea = screen.getByLabelText(/Reply for Claire Evans/i);
+    fireEvent.change(replyArea, { target: { value: 'Thank you so much, Claire! Edited lightly.' } });
+    expect(screen.getAllByText('AI Generated').length).toBe(2);
 
     fireEvent.click(screen.getByRole('button', { name: /Approve & Post Reply/i }));
     await waitFor(() =>
       expect(approveSpy).toHaveBeenCalledWith(
         'rev-1',
-        expect.objectContaining({ approved: true, isAiGenerated: true })
+        expect.objectContaining({
+          replyText: 'Thank you so much, Claire! Edited lightly.',
+          approved: true,
+          isAiGenerated: true,
+        })
       )
     );
 

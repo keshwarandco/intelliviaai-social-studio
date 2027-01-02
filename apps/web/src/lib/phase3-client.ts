@@ -15,6 +15,7 @@ import type {
   WebPushSubscribeInput,
 } from '@intellivia/shared';
 import type { ApiHttpTransport } from './api-http';
+import { openAuthenticatedSseStream } from './sse-stream';
 import type {
   AttributionSummaryRecord,
   CustomDomainRecord,
@@ -51,6 +52,26 @@ export class Phase3ApiClient {
 
   getInboxStreamUrl(): string {
     return `${this.transport.getBaseUrl()}/api/v1/inbox/stream`;
+  }
+
+  openInboxStream(options: {
+    signal: AbortSignal;
+    onEvent: (eventName: string, data: string) => void;
+    onError?: (err: unknown) => void;
+  }): void {
+    const headers: Record<string, string> = {};
+    const token = this.transport.getAccessToken();
+    const workspaceId = this.transport.getActiveWorkspaceId();
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    if (workspaceId) headers['X-Workspace-Id'] = workspaceId;
+
+    openAuthenticatedSseStream({
+      url: this.getInboxStreamUrl(),
+      headers,
+      signal: options.signal,
+      onEvent: options.onEvent,
+      onError: options.onError,
+    });
   }
 
   listInboxThreads(

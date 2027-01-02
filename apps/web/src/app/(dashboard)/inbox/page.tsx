@@ -33,6 +33,7 @@ export default function InboxPage() {
     const controller = new AbortController();
     setThreads([]);
     setSelectedId(null);
+    setBusy(false);
     setFeedback(null);
     setError(null);
 
@@ -60,15 +61,13 @@ export default function InboxPage() {
         setError(err instanceof Error ? err.message : 'Failed to load inbox threads');
       });
 
-    let eventSource: EventSource | null = null;
-    if (typeof EventSource !== 'undefined') {
-      eventSource = new EventSource(phase3Client.getInboxStreamUrl(), { withCredentials: true });
-      const handleThreadEvent = (evt: Event) => {
-        if (requestId !== activeReqRef.current) return;
+    phase3Client.openInboxStream({
+      signal: controller.signal,
+      onEvent: (eventName, rawData) => {
+        if (controller.signal.aborted || requestId !== activeReqRef.current) return;
+        if (eventName !== 'thread.created' && eventName !== 'thread.updated') return;
         try {
-          const parsed = JSON.parse((evt as MessageEvent<string>).data) as {
-            thread?: InboxThreadRecord;
-          };
+          const parsed = JSON.parse(rawData) as { thread?: InboxThreadRecord };
           if (!parsed.thread || parsed.thread.workspaceId !== activeWorkspace.workspaceId) return;
           const incoming = parsed.thread;
           setThreads((prev) => {
@@ -78,77 +77,85 @@ export default function InboxPage() {
         } catch {
           // Ignore malformed SSE frames
         }
-      };
-      eventSource.addEventListener('thread.created', handleThreadEvent);
-      eventSource.addEventListener('thread.updated', handleThreadEvent);
-    }
+      },
+    });
 
-    return () => {
-      controller.abort();
-      eventSource?.close();
-    };
+    return () => controller.abort();
   }, [authenticated, canRead, activeWorkspace.workspaceId, channelFilter, statusFilter]);
 
   const selectedThread = threads.find((t) => t.id === selectedId) ?? threads[0] ?? null;
 
   async function handleReply(threadId: string, body: string, isAiGenerated: boolean): Promise<boolean> {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     setFeedback(null);
     try {
       const res = await phase3Client.replyInboxThread(threadId, { body, isAiGenerated });
+      if (activeReqRef.current !== reqSeq) return false;
       setThreads((prev) => prev.map((t) => (t.id === threadId ? res.thread : t)));
       setFeedback('Reply dispatched and SLA timer cleared.');
       return true;
     } catch (err) {
+      if (activeReqRef.current !== reqSeq) return false;
       setError(err instanceof Error ? err.message : 'Failed to send reply');
       return false;
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
   async function handleAddNote(threadId: string, body: string): Promise<boolean> {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     setFeedback(null);
     try {
       const res = await phase3Client.addInboxNote(threadId, { body, isInternal: true });
+      if (activeReqRef.current !== reqSeq) return false;
       setThreads((prev) => prev.map((t) => (t.id === threadId ? res.thread : t)));
       setFeedback('Internal team note added.');
       return true;
     } catch (err) {
+      if (activeReqRef.current !== reqSeq) return false;
       setError(err instanceof Error ? err.message : 'Failed to add internal note');
       return false;
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
   async function handleAiDraft(threadId: string) {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     try {
-      return await phase3Client.generateInboxAiDraft(threadId, {});
+      const draft = await phase3Client.generateInboxAiDraft(threadId, {});
+      return activeReqRef.current === reqSeq ? draft : null;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'AI draft generation failed');
+      if (activeReqRef.current === reqSeq) {
+        setError(err instanceof Error ? err.message : 'AI draft generation failed');
+      }
       return null;
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
   async function handleStatusChange(threadId: string, status: InboxThreadStatus) {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     try {
       const res = await phase3Client.updateInboxThreadStatus(threadId, { status });
+      if (activeReqRef.current !== reqSeq) return;
       setThreads((prev) => prev.map((t) => (t.id === threadId ? res.thread : t)));
       setFeedback(`Thread marked ${status}.`);
     } catch (err) {
+      if (activeReqRef.current !== reqSeq) return;
       setError(err instanceof Error ? err.message : 'Failed to update thread status');
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 

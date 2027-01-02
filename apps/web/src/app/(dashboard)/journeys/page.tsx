@@ -31,6 +31,7 @@ export default function JourneysPage() {
     const controller = new AbortController();
     setJourneys([]);
     setEnrollmentsByJourney({});
+    setBusy(false);
     setFeedback(null);
     setError(null);
 
@@ -53,47 +54,56 @@ export default function JourneysPage() {
   }, [authenticated, canRead, activeWorkspace.workspaceId]);
 
   async function handleCreateJourney(input: JourneyCreateInput): Promise<boolean> {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     setFeedback(null);
     try {
       const res = await phase3Client.createJourney(input);
+      if (activeReqRef.current !== reqSeq) return false;
       setJourneys((prev) => [res.journey, ...prev]);
       setFeedback(`Created journey "${res.journey.name}".`);
       return true;
     } catch (err) {
+      if (activeReqRef.current !== reqSeq) return false;
       setError(err instanceof Error ? err.message : 'Failed to create journey');
       return false;
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
   async function handleToggleStatus(journey: JourneyRecord) {
+    const reqSeq = activeReqRef.current;
     const nextStatus: JourneyStatus = journey.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE';
     setBusy(true);
     setError(null);
     try {
       const res = await phase3Client.updateJourneyStatus(journey.id, nextStatus);
+      if (activeReqRef.current !== reqSeq) return;
       setJourneys((prev) => prev.map((j) => (j.id === journey.id ? res.journey : j)));
       setFeedback(`Journey "${journey.name}" is now ${res.journey.status}.`);
     } catch (err) {
+      if (activeReqRef.current !== reqSeq) return;
       setError(err instanceof Error ? err.message : 'Failed to update journey status');
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
   async function handleLoadEnrollments(journeyId: string) {
+    const reqSeq = activeReqRef.current;
     setBusy(true);
     setError(null);
     try {
       const res = await phase3Client.listJourneyEnrollments(journeyId);
+      if (activeReqRef.current !== reqSeq) return;
       setEnrollmentsByJourney((prev) => ({ ...prev, [journeyId]: res.enrollments }));
     } catch (err) {
+      if (activeReqRef.current !== reqSeq) return;
       setError(err instanceof Error ? err.message : 'Failed to load enrollments');
     } finally {
-      setBusy(false);
+      if (activeReqRef.current === reqSeq) setBusy(false);
     }
   }
 
