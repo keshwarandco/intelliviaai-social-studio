@@ -46,6 +46,8 @@ import type { MobilePushService } from './modules/mobile-push/mobile-push.servic
 import { registerMailboxAndResidencyRoutes } from './modules/mailbox-sync/mailbox-sync.routes.js';
 import type { MailboxSyncService } from './modules/mailbox-sync/mailbox-sync.service.js';
 import type { RegionConnectionRouter } from './modules/residency/region-router.js';
+import { registerAgencySplitRoutes } from './modules/billing/agency-split.routes.js';
+import type { AgencySplitService } from './modules/billing/agency-split.service.js';
 import { registerLegacyRoutes } from './modules/legacy-bridge/legacy.routes.js';
 import type { LegacyService } from './modules/legacy-bridge/legacy.service.js';
 
@@ -88,6 +90,7 @@ export interface ApiAppDeps {
   mobilePushService?: MobilePushService;
   mailboxSyncService?: MailboxSyncService;
   regionRouter?: RegionConnectionRouter;
+  agencySplitService?: AgencySplitService;
   legacyService: LegacyService;
 }
 
@@ -228,6 +231,12 @@ export async function buildApiApp(deps: ApiAppDeps): Promise<FastifyInstance> {
     registerMailboxAndResidencyRoutes(app, {
       mailboxSyncService: deps.mailboxSyncService,
       regionRouter: deps.regionRouter,
+    });
+  }
+
+  if (deps.agencySplitService) {
+    registerAgencySplitRoutes(app, {
+      agencySplitService: deps.agencySplitService,
     });
   }
 

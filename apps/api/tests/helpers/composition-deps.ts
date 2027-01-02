@@ -48,6 +48,10 @@ import {
   MailboxSyncService,
 } from '../../src/modules/mailbox-sync/mailbox-sync.service.js';
 import { RegionConnectionRouter } from '../../src/modules/residency/region-router.js';
+import {
+  AgencySplitService,
+  InMemoryAgencySplitStore,
+} from '../../src/modules/billing/agency-split.service.js';
 import { LegacyService } from '../../src/modules/legacy-bridge/legacy.service.js';
 import { createInMemoryLegacyStore } from '../../src/modules/legacy-bridge/legacy.memory-store.js';
 
@@ -281,6 +285,9 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     defaultUri: 'mongodb://127.0.0.1:27017/intellivia_test',
     strict: false,
   });
+  const agencySplitService = new AgencySplitService({
+    store: new InMemoryAgencySplitStore(),
+  });
   const journeysService = new JourneysService({
     store: new InMemoryJourneysStore(),
     enqueueOutbox: async () => ({}),
@@ -347,6 +354,7 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     mobilePushService,
     mailboxSyncService,
     regionRouter,
+    agencySplitService,
     legacyService,
     ...overrides,
   };

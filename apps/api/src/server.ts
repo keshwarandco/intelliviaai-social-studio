@@ -22,6 +22,7 @@ import {
   type RedisStatsClient,
 } from './config/server-wiring.js';
 import {
+  createAgencySplitService,
   createMailboxSyncService,
   createMobilePushService,
   createRegionConnectionRouter,
@@ -201,6 +202,10 @@ export async function startApiServer(
       mobilePushService,
       mailboxSyncService,
       regionRouter,
+      agencySplitService: createAgencySplitService({
+        rawEnv,
+        webBaseUrl: env.WEB_BASE_URL,
+      }),
       legacyService: new LegacyService({
         jwtSecret: env.JWT_SECRET,
         chatResponder: createLegacyChatResponder({ rawEnv, integrationsService }),

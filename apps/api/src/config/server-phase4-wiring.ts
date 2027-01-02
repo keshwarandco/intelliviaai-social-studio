@@ -11,6 +11,10 @@ import {
   MongoHomeCommandReader,
   MongoMobilePushStore,
 } from '../modules/mobile-push/mobile-push.store.js';
+import {
+  AgencySplitService,
+  MongoAgencySplitStore,
+} from '../modules/billing/agency-split.service.js';
 import { RegionConnectionRouter } from '../modules/residency/region-router.js';
 
 /**
@@ -68,4 +72,23 @@ export function createRegionConnectionRouter(
   fallbackUri: string
 ): RegionConnectionRouter {
   return RegionConnectionRouter.fromEnv(rawEnv, fallbackUri);
+}
+
+/**
+ * Instantiates AgencySplitService for Stripe Connect & Razorpay Route pass-through billing.
+ */
+export function createAgencySplitService(options: {
+  rawEnv?: Record<string, string | undefined>;
+  webBaseUrl?: string;
+  fetchImpl?: typeof fetch;
+} = {}): AgencySplitService {
+  const rawEnv = options.rawEnv ?? {};
+  return new AgencySplitService({
+    store: new MongoAgencySplitStore(),
+    stripeSecretKey: rawEnv.STRIPE_SECRET_KEY?.trim(),
+    razorpayKeyId: rawEnv.RAZORPAY_KEY_ID?.trim(),
+    razorpayKeySecret: rawEnv.RAZORPAY_KEY_SECRET?.trim(),
+    webBaseUrl: options.webBaseUrl,
+    fetchImpl: options.fetchImpl,
+  });
 }
