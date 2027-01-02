@@ -2,22 +2,32 @@
   "expo": {
     "name": "IntelliviaAI Studio",
     "slug": "intelliviaai-studio",
-    "version": "0.1.0",
+    "version": "1.0.0",
     "orientation": "portrait",
     "scheme": "intelliviaai",
     "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.intelliviaai.studio"
+      "bundleIdentifier": "com.intelliviaai.studio",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Capture brand photos and videos in Mobile Quick Studio.",
+        "NSPhotoLibraryUsageDescription": "Select campaign media from your photo library to schedule or publish."
+      }
     },
     "android": {
-      "package": "com.intelliviaai.studio"
+      "package": "com.intelliviaai.studio",
+      "permissions": [
+        "CAMERA",
+        "READ_MEDIA_IMAGES",
+        "READ_MEDIA_VIDEO",
+        "POST_NOTIFICATIONS"
+      ]
     },
     "extra": {
       "apiBaseUrl": "https://api.intelliviaai.com",
       "internalNotificationChannel": "expo_push",
       "outboundCustomerWebPushChannel": "web_push",
-      "phase": "phase1-contract-skeleton"
+      "phase": "phase4-full-mobile"
     }
   }
 }

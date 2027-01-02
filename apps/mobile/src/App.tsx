@@ -13,6 +13,12 @@ import {
   type TargetCountry,
   type WorkspaceRole,
 } from '@intellivia/shared';
+import type { MobileSessionController } from './lib/mobile-state.js';
+import { HomeCommandScreen } from './screens/home-command.screen.js';
+import { ApprovalsQueueScreen } from './screens/approvals-queue.screen.js';
+import { QuickStudioScreen } from './screens/quick-studio.screen.js';
+import { MobileInboxScreen } from './screens/mobile-inbox.screen.js';
+import { CampaignsControlScreen } from './screens/campaigns-control.screen.js';
 
 export interface MobileShellProps {
   workspaceName?: string;
@@ -46,10 +52,21 @@ export interface MobileWorkspaceContractSnapshot {
   attributionModels: readonly AttributionModel[];
 }
 
+export function createMobileWorkspaceModules(session: MobileSessionController) {
+  return {
+    session,
+    permissions: session.getCapabilities(),
+    home: new HomeCommandScreen(session),
+    approvals: new ApprovalsQueueScreen(session),
+    quickStudio: new QuickStudioScreen(session),
+    inbox: new MobileInboxScreen(session),
+    campaigns: new CampaignsControlScreen(session),
+  };
+}
+
 /**
- * Shared-contract skeleton for the Phase 4 Expo mobile app, keeping RBAC,
- * 7-country regulation profiles, publication states, and Phase 3 permissions
- * aligned with @intellivia/shared.
+ * Shared-contract snapshot aligned with @intellivia/shared across all 7 markets
+ * and 7 RBAC roles for the Phase 4 Expo mobile app.
  */
 export function buildMobileShellSnapshot(
   props: MobileShellProps = {}
