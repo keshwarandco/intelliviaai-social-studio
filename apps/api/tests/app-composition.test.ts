@@ -78,6 +78,10 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
       { method: 'POST', url: '/api/v1/short-links' },
       { method: 'GET', url: '/api/v1/domains' },
       { method: 'POST', url: '/api/v1/domains' },
+      { method: 'GET', url: '/api/v1/seo/articles' },
+      { method: 'POST', url: '/api/v1/seo/articles' },
+      { method: 'GET', url: '/api/v1/seo/gbp-reviews' },
+      { method: 'POST', url: '/api/v1/seo/gbp-reviews/sync' },
       { method: 'POST', url: '/api/v1/compliance/dsar/export' },
       { method: 'GET', url: '/api/leads' },
     ];

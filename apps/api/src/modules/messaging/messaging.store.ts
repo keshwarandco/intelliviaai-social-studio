@@ -6,6 +6,7 @@ import {
   type DeliveryReceiptDoc,
   type DeliveryReceiptStatus,
 } from '../../models/delivery-receipt.model.js';
+import { WebPushSubscriptionModel } from '../../models/web-push-subscription.model.js';
 import { WorkspaceModel } from '../../models/workspace.model.js';
 import { WorkspaceIntegrationModel } from '../../models/workspace-integration.model.js';
 import { isValidObjectIdValue } from '../../plugins/tenant-plugin.js';
@@ -35,6 +36,16 @@ export interface ContactMessagingTarget extends ContactComplianceState {
   id: string;
   email?: string;
   phone?: string;
+}
+
+export interface WebPushSubscriptionTarget {
+  id: string;
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  expirationTime?: number | null;
 }
 
 export interface StoredDeliveryReceipt {
@@ -68,6 +79,10 @@ export type DeliveryReceiptUpdatePatch = Partial<
 
 export interface MessagingStore {
   findContact(workspaceId: string, contactId: string): Promise<ContactMessagingTarget | null>;
+  findActiveWebPushSubscription?(
+    workspaceId: string,
+    contactId: string
+  ): Promise<WebPushSubscriptionTarget | null>;
   getWorkspaceComplianceConfig(workspaceId: string): Promise<WorkspaceComplianceConfig | null>;
   findReceiptByIdempotencyKey(
     workspaceId: string,
@@ -151,6 +166,28 @@ export class MongoMessagingStore implements MessagingStore {
       caslConsentType: doc.caslConsentType,
       caslConsentedAt: doc.caslConsentedAt,
       isErased: doc.isErased,
+    };
+  }
+
+  async findActiveWebPushSubscription(
+    workspaceId: string,
+    contactId: string
+  ): Promise<WebPushSubscriptionTarget | null> {
+    if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(contactId)) return null;
+    const doc = await WebPushSubscriptionModel.findOne({
+      workspaceId,
+      contactId,
+      status: 'ACTIVE',
+      consentGranted: true,
+    })
+      .sort({ updatedAt: -1 })
+      .lean();
+    if (!doc) return null;
+    return {
+      id: doc._id.toHexString(),
+      endpoint: doc.endpoint,
+      keys: { p256dh: doc.keys.p256dh, auth: doc.keys.auth },
+      expirationTime: doc.expirationTime ?? null,
     };
   }
 
@@ -277,11 +314,23 @@ export class MongoMessagingStore implements MessagingStore {
 
 export class InMemoryMessagingStore implements MessagingStore {
   private readonly contacts = new Map<string, ContactMessagingTarget & { workspaceId: string }>();
+  private readonly webPushSubscriptions = new Map<string, WebPushSubscriptionTarget>();
   private readonly configs = new Map<string, WorkspaceComplianceConfig>();
   public readonly receipts: StoredDeliveryReceipt[] = [];
 
   seedContact(workspaceId: string, contact: ContactMessagingTarget): void {
     this.contacts.set(`${workspaceId}:${contact.id}`, { ...contact, workspaceId });
+  }
+
+  seedWebPushSubscription(
+    workspaceId: string,
+    contactId: string,
+    sub: WebPushSubscriptionTarget
+  ): void {
+    this.webPushSubscriptions.set(`${workspaceId}:${contactId}`, {
+      ...sub,
+      keys: { ...sub.keys },
+    });
   }
 
   seedWorkspaceConfig(workspaceId: string, config: WorkspaceComplianceConfig): void {
@@ -291,6 +340,14 @@ export class InMemoryMessagingStore implements MessagingStore {
   async findContact(workspaceId: string, contactId: string): Promise<ContactMessagingTarget | null> {
     const found = this.contacts.get(`${workspaceId}:${contactId}`);
     return found ? { ...found } : null;
+  }
+
+  async findActiveWebPushSubscription(
+    workspaceId: string,
+    contactId: string
+  ): Promise<WebPushSubscriptionTarget | null> {
+    const found = this.webPushSubscriptions.get(`${workspaceId}:${contactId}`);
+    return found ? { ...found, keys: { ...found.keys } } : null;
   }
 
   async getWorkspaceComplianceConfig(workspaceId: string): Promise<WorkspaceComplianceConfig | null> {

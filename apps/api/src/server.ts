@@ -15,6 +15,7 @@ import {
   createJourneysService,
   createLegacyChatResponder,
   createLiveIntegrationProbe,
+  createSeoService,
   createVideoStudioService,
   withTimeout,
   type RedisStatsClient,
@@ -167,6 +168,13 @@ export async function startApiServer(
         rawEnv,
         integrationsService,
         conversionsService,
+      }),
+      seoService: createSeoService({
+        integrationsService,
+        unifiedAIService,
+        brandKitService,
+        subjectService,
+        webBaseUrl: env.WEB_BASE_URL,
       }),
       legacyService: new LegacyService({
         jwtSecret: env.JWT_SECRET,

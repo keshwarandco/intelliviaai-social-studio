@@ -293,6 +293,18 @@ export class MessagingService {
 
     validateRequiredChannelFields(parsed.channel, contact, parsed.subject);
 
+    const webPushSub =
+      parsed.channel === 'web_push'
+        ? await this.store.findActiveWebPushSubscription?.(params.workspaceId, contact.id)
+        : null;
+    if (parsed.channel === 'web_push' && !webPushSub) {
+      throw new MessagingError(
+        400,
+        'Contact has no active web_push subscription',
+        'MISSING_WEB_PUSH_SUBSCRIPTION'
+      );
+    }
+
     const provider = resolveMessagingProvider(parsed.channel, contact.country, parsed.provider);
     const idempotencyKey = parsed.idempotencyKey ?? `msg:${params.workspaceId}:${randomUUID()}`;
 
@@ -458,7 +470,20 @@ export class MessagingService {
           country: contact.country,
           channel: parsed.channel,
           provider,
-          to: parsed.channel === 'email' ? contact.email : contact.phone,
+          to:
+            parsed.channel === 'email'
+              ? contact.email
+              : parsed.channel === 'web_push'
+                ? webPushSub?.endpoint
+                : contact.phone,
+          ...(webPushSub
+            ? {
+                webPushSubscription: {
+                  endpoint: webPushSub.endpoint,
+                  keys: webPushSub.keys,
+                },
+              }
+            : {}),
           from: resolvedCreds.secrets.fromEmail ?? resolvedCreds.secrets.from ?? parsed.from,
           senderHeader: resolvedCreds.secrets.senderHeader ?? parsed.senderHeader,
           subject: parsed.subject,

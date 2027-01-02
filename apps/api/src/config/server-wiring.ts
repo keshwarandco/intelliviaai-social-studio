@@ -20,7 +20,11 @@ import { createLiveIntegrationProbe } from '../modules/integrations/live-probe.j
 import { LegacyBridgeError, type LegacyChatResponder } from '../modules/legacy-bridge/legacy.errors.js';
 
 export { createLiveIntegrationProbe };
-export { createFunnelsService, createJourneysService } from './server-phase3-wiring.js';
+export {
+  createFunnelsService,
+  createJourneysService,
+  createSeoService,
+} from './server-phase3-wiring.js';
 
 const CHAT_TIMEOUT_MS = 15_000;
 
@@ -63,14 +67,16 @@ export function createEnvPlatformCredentials(
 ): PlatformCredentialsProvider {
   return (provider: IntegrationProvider) => {
     switch (provider) {
-      case 'openai':
-        return compactSecrets({ apiKey: rawEnv.OPENAI_API_KEY });
-      case 'google_gemini':
-        return compactSecrets({ apiKey: rawEnv.GEMINI_API_KEY });
-      case 'anthropic':
-        return compactSecrets({ apiKey: rawEnv.ANTHROPIC_API_KEY });
-      case 'runway':
-        return compactSecrets({ apiKey: rawEnv.RUNWAY_API_KEY });
+      case 'openai': return compactSecrets({ apiKey: rawEnv.OPENAI_API_KEY });
+      case 'google_gemini': return compactSecrets({ apiKey: rawEnv.GEMINI_API_KEY });
+      case 'anthropic': return compactSecrets({ apiKey: rawEnv.ANTHROPIC_API_KEY });
+      case 'runway': return compactSecrets({ apiKey: rawEnv.RUNWAY_API_KEY });
+      case 'web_push':
+        return compactSecrets({
+          publicKey: rawEnv.VAPID_PUBLIC_KEY,
+          privateKey: rawEnv.VAPID_PRIVATE_KEY,
+          subject: rawEnv.VAPID_SUBJECT,
+        });
       case 'tiktok':
         return compactSecrets({
           clientKey: rawEnv.TIKTOK_CLIENT_KEY,

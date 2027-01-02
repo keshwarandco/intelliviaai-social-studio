@@ -26,6 +26,13 @@ export interface DirectMessageJobData {
   idempotencyKey?: string;
   creditReservationKey?: string;
   credentials?: Record<string, string>;
+  webPushSubscription?: {
+    endpoint: string;
+    keys: {
+      p256dh: string;
+      auth: string;
+    };
+  };
 }
 
 export interface ComplianceDecisionLike {

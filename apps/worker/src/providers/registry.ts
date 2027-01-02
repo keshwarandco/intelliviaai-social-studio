@@ -6,19 +6,14 @@ import type {
   DeliveryReceiptRecord,
   PreflightFn,
 } from '../queues/omnichannel-dispatch.worker.js';
-import type { SocialAdapterRegistry } from '../queues/social-publish.worker.js';
 import type { FetchLike } from './http-client.js';
-import { MetaAdapter } from './meta.adapter.js';
-import { LinkedInAdapter } from './linkedin.adapter.js';
-import { GbpAdapter } from './gbp.adapter.js';
-import { YouTubeAdapter } from './youtube.adapter.js';
-import { XAdapter } from './x.adapter.js';
-import { TikTokAdapter } from './tiktok.adapter.js';
-import { PinterestAdapter } from './pinterest.adapter.js';
 import { WhatsAppCloudAdapter } from './whatsapp-cloud.adapter.js';
 import { EmailAdapter } from './email.adapter.js';
 import { TwilioSmsAdapter } from './twilio-sms.adapter.js';
 import { DltSmsAdapter } from './dlt-sms.adapter.js';
+import { WebPushAdapter, type WebPushDnsLookupFn } from './web-push.adapter.js';
+
+export { createDefaultSocialAdapters } from './social-registry.js';
 
 export type MessagingCredentialResolver = (
   workspaceId: string,
@@ -27,6 +22,7 @@ export type MessagingCredentialResolver = (
 
 export interface DefaultAdaptersOptions {
   fetchImpl?: FetchLike;
+  dnsLookup?: WebPushDnsLookupFn;
   rawEnv?: Record<string, string | undefined>;
   defaultFromEmail?: string;
 }
@@ -39,133 +35,17 @@ export interface DefaultWorkerDepsOptions extends DefaultAdaptersOptions {
 }
 
 /**
- * Builds the default registry of real fetch-based social provider adapters.
+ * Instantiates all 5 fetch-based omnichannel messaging adapters (including customer web_push).
  */
-export function createDefaultSocialAdapters(
-  options: { fetchImpl?: FetchLike } = {}
-): SocialAdapterRegistry {
-  const meta = new MetaAdapter({ fetchImpl: options.fetchImpl });
-  const linkedin = new LinkedInAdapter({ fetchImpl: options.fetchImpl });
-  const gbp = new GbpAdapter({ fetchImpl: options.fetchImpl });
-  const youtube = new YouTubeAdapter({ fetchImpl: options.fetchImpl });
-  const x = new XAdapter({ fetchImpl: options.fetchImpl });
-  const tiktok = new TikTokAdapter({ fetchImpl: options.fetchImpl });
-  const pinterest = new PinterestAdapter({ fetchImpl: options.fetchImpl });
-
-  return {
-    meta_fb: {
-      publish: (input) =>
-        meta.publish({
-          provider: 'meta_fb',
-          caption: input.caption,
-          mediaUrls: input.mediaUrls,
-          credentials: {
-            accessToken: input.credentials.accessToken ?? '',
-            pageId: input.credentials.pageId,
-          },
-        }),
-    },
-    meta_ig: {
-      publish: (input) =>
-        meta.publish({
-          provider: 'meta_ig',
-          caption: input.caption,
-          mediaUrls: input.mediaUrls,
-          credentials: {
-            accessToken: input.credentials.accessToken ?? '',
-            igUserId: input.credentials.igUserId,
-          },
-        }),
-    },
-    meta_threads: {
-      publish: (input) =>
-        meta.publish({
-          provider: 'meta_threads',
-          caption: input.caption,
-          mediaUrls: input.mediaUrls,
-          credentials: {
-            accessToken: input.credentials.accessToken ?? '',
-            threadsUserId: input.credentials.threadsUserId,
-          },
-        }),
-    },
-    linkedin: {
-      publish: (input) =>
-        linkedin.publish({
-          caption: input.caption,
-          credentials: {
-            accessToken: input.credentials.accessToken ?? '',
-            authorUrn: input.credentials.authorUrn ?? '',
-          },
-        }),
-    },
-    google_business: {
-      publish: (input) =>
-        gbp.publish({
-          caption: input.caption,
-          mediaUrls: input.mediaUrls,
-          credentials: {
-            accessToken: input.credentials.accessToken ?? '',
-            locationName: input.credentials.locationName ?? '',
-          },
-        }),
-    },
-    youtube: {
-      publish: (input) =>
-        youtube.publish({
-          title: input.title,
-          caption: input.caption,
-          mediaUrls: input.mediaUrls,
-          credentials: {
-            accessToken: input.credentials.accessToken ?? '',
-          },
-        }),
-    },
-    x_twitter: {
-      publish: (input) =>
-        x.publish({
-          caption: input.caption,
-          credentials: {
-            accessToken: input.credentials.accessToken ?? '',
-          },
-        }),
-    },
-    tiktok: {
-      publish: (input) =>
-        tiktok.publish({
-          title: input.title,
-          caption: input.caption,
-          mediaUrls: input.mediaUrls,
-          credentials: {
-            accessToken: input.credentials.accessToken ?? '',
-            privacyLevel: input.credentials.privacyLevel,
-          },
-        }),
-    },
-    pinterest: {
-      publish: (input) =>
-        pinterest.publish({
-          title: input.title,
-          caption: input.caption,
-          mediaUrls: input.mediaUrls,
-          credentials: {
-            accessToken: input.credentials.accessToken ?? '',
-            boardId: input.credentials.boardId,
-          },
-        }),
-    },
-  };
-}
-
-/**
- * Instantiates all 4 fetch-based omnichannel messaging adapters.
- */
-export function createDefaultMessagingAdapters(options: { fetchImpl?: FetchLike } = {}) {
+export function createDefaultMessagingAdapters(
+  options: { fetchImpl?: FetchLike; dnsLookup?: WebPushDnsLookupFn } = {}
+) {
   return {
     whatsapp: new WhatsAppCloudAdapter({ fetchImpl: options.fetchImpl }),
     email: new EmailAdapter({ fetchImpl: options.fetchImpl }),
     twilioSms: new TwilioSmsAdapter({ fetchImpl: options.fetchImpl }),
     dltSms: new DltSmsAdapter({ fetchImpl: options.fetchImpl }),
+    webPush: new WebPushAdapter({ fetchImpl: options.fetchImpl, dnsLookup: options.dnsLookup }),
   };
 }
 
@@ -212,6 +92,16 @@ function resolveEnvCredentials(
         ...(rawEnv.DLT_SENDER_HEADER ? { senderHeader: rawEnv.DLT_SENDER_HEADER.trim() } : {}),
       };
     }
+    case 'web_push': {
+      const publicKey = rawEnv.VAPID_PUBLIC_KEY?.trim();
+      const privateKey = rawEnv.VAPID_PRIVATE_KEY?.trim();
+      if (!publicKey || !privateKey) return null;
+      return {
+        publicKey,
+        privateKey,
+        ...(rawEnv.VAPID_SUBJECT ? { subject: rawEnv.VAPID_SUBJECT.trim() } : {}),
+      };
+    }
     default:
       return null;
   }
@@ -242,7 +132,10 @@ function defaultWorkerPreflight(job: DirectMessageJobData) {
 export function createDefaultWorkerDeps(
   options: DefaultWorkerDepsOptions = {}
 ): DirectMessageDepsObject {
-  const adapters = createDefaultMessagingAdapters({ fetchImpl: options.fetchImpl });
+  const adapters = createDefaultMessagingAdapters({
+    fetchImpl: options.fetchImpl,
+    dnsLookup: options.dnsLookup,
+  });
   const rawEnv = options.rawEnv ?? process.env;
   const defaultFromEmail =
     options.defaultFromEmail ?? rawEnv.DEFAULT_FROM_EMAIL?.trim() ?? 'noreply@intelliviaai.com';
@@ -269,6 +162,12 @@ export function createDefaultWorkerDeps(
                 : 'twilio_sms'
               : job.channel);
 
+      if (provider === 'expo_push') {
+        throw new Error(
+          'Provider expo_push is reserved for internal mobile team alerts; use web_push for customer notifications'
+        );
+      }
+
       const creds =
         job.credentials ??
         (options.resolveMessagingCredentials
@@ -278,6 +177,27 @@ export function createDefaultWorkerDeps(
 
       if (!creds) {
         throw new Error(`Missing credentials for provider ${provider}`);
+      }
+
+      if (provider === 'web_push') {
+        const sub = job.webPushSubscription;
+        if (!sub?.endpoint || !sub.keys?.p256dh || !sub.keys?.auth) {
+          throw new Error('Missing web_push subscription endpoint or keys');
+        }
+        const res = await adapters.webPush.send({
+          subscription: sub,
+          payload: {
+            title: job.subject?.trim() || 'Notification',
+            body: job.body ?? '',
+            ...(job.replyToToken ? { tag: job.replyToToken } : {}),
+          },
+          credentials: {
+            publicKey: creds.publicKey ?? '',
+            privateKey: creds.privateKey ?? '',
+            subject: creds.subject,
+          },
+        });
+        return { externalMessageId: res.externalMessageId, provider: 'web_push' };
       }
 
       if (provider === 'resend_email' || provider === 'aws_ses') {

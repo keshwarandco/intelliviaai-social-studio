@@ -1,3 +1,6 @@
+import type { UnifiedAIService } from '../modules/ai-studio/unified-ai.service.js';
+import type { BrandKitService } from '../modules/catalog/brand-kit.service.js';
+import type { SubjectService } from '../modules/catalog/subject.service.js';
 import type { ConversionsService } from '../modules/conversions/conversions.service.js';
 import {
   createCalendarBookingClient,
@@ -9,6 +12,7 @@ import {
 } from '../modules/funnels/funnels.service.js';
 import type { IntegrationsService } from '../modules/integrations/integrations.service.js';
 import { JourneysService } from '../modules/journeys/journeys.service.js';
+import { SeoService } from '../modules/seo/seo.service.js';
 
 /**
  * Instantiates JourneysService backed by MongoJourneysStore and durable transactional outbox.
@@ -79,5 +83,27 @@ export function createFunnelsService(options: {
           },
         }
       : {}),
+  });
+}
+
+/**
+ * Instantiates SeoService for AI SEO articles, JSON-LD publishing, GBP reviews,
+ * and public customer web_push subscriptions.
+ */
+export function createSeoService(options: {
+  integrationsService: Pick<IntegrationsService, 'resolveProviderCredentials'>;
+  unifiedAIService: Pick<UnifiedAIService, 'generatePostVariations'>;
+  brandKitService: Pick<BrandKitService, 'getBrandKit'>;
+  subjectService: Pick<SubjectService, 'getSubject'>;
+  webBaseUrl?: string;
+  fetchImpl?: typeof fetch;
+}): SeoService {
+  return new SeoService({
+    integrationsService: options.integrationsService,
+    unifiedAIService: options.unifiedAIService,
+    brandKitService: options.brandKitService,
+    subjectService: options.subjectService,
+    webBaseUrl: options.webBaseUrl,
+    fetchImpl: options.fetchImpl,
   });
 }
