@@ -161,6 +161,16 @@ export interface SeoStore {
   }): Promise<boolean>;
 
   createArticle(input: CreateSeoArticleStoreInput): Promise<StoredSeoArticle>;
+  existsArticleBySlug(workspaceId: string, slug: string): Promise<boolean>;
+  updateArticlePublishResults(
+    workspaceId: string,
+    articleId: string,
+    update: {
+      targetResults: SeoTargetPublishResultDoc[];
+      status?: SeoArticleStatus;
+      publishedAt?: Date;
+    }
+  ): Promise<StoredSeoArticle | null>;
   listArticles(
     workspaceId: string,
     filter?: { status?: SeoArticleStatus; limit?: number }

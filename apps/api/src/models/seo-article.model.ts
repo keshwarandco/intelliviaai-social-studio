@@ -7,7 +7,7 @@ import {
 } from '@intellivia/shared';
 import { tenantPlugin } from '../plugins/tenant-plugin.js';
 
-export const SEO_ARTICLE_STATUSES = ['DRAFT', 'PUBLISHED'] as const;
+export const SEO_ARTICLE_STATUSES = ['DRAFT', 'PUBLISHED', 'FAILED'] as const;
 export type SeoArticleStatus = (typeof SEO_ARTICLE_STATUSES)[number];
 
 export const SEO_TARGET_RESULT_STATUSES = ['PUBLISHED', 'FAILED', 'SKIPPED'] as const;

@@ -250,6 +250,7 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     unifiedAIService,
     brandKitService,
     subjectService,
+    contactLinkSecret: TEST_JWT_SECRET,
   });
   const legacyService = new LegacyService({
     jwtSecret: TEST_JWT_SECRET,

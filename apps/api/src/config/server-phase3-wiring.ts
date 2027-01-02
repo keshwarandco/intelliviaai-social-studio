@@ -12,7 +12,7 @@ import {
 } from '../modules/funnels/funnels.service.js';
 import type { IntegrationsService } from '../modules/integrations/integrations.service.js';
 import { JourneysService } from '../modules/journeys/journeys.service.js';
-import { SeoService } from '../modules/seo/seo.service.js';
+import { SeoService, createContactLinkToken } from '../modules/seo/seo.service.js';
 
 /**
  * Instantiates JourneysService backed by MongoJourneysStore and durable transactional outbox.
@@ -31,6 +31,7 @@ export function createFunnelsService(options: {
   integrationsService: Pick<IntegrationsService, 'resolveProviderCredentials'>;
   conversionsService?: Pick<ConversionsService, 'recordAndQueueConversion'>;
   recordAttributionTouchpoint?: (input: FunnelAttributionTouchpointInput) => Promise<unknown>;
+  contactLinkSecret?: string;
   fetchImpl?: typeof fetch;
 }): FunnelsService {
   const domainProvider = createCompositeDomainProvider({
@@ -55,6 +56,16 @@ export function createFunnelsService(options: {
     turnstileSecretKey: options.rawEnv.TURNSTILE_SECRET_KEY,
     fetchImpl: options.fetchImpl,
     recordAttributionTouchpoint: options.recordAttributionTouchpoint,
+    ...(options.contactLinkSecret
+      ? {
+          signContactLinkToken: ({ workspaceId, contactId }) =>
+            createContactLinkToken({
+              workspaceId,
+              contactId,
+              secret: options.contactLinkSecret!,
+            }),
+        }
+      : {}),
     ...(options.conversionsService
       ? {
           recordConversionEvent: async (input) => {
@@ -96,6 +107,7 @@ export function createSeoService(options: {
   brandKitService: Pick<BrandKitService, 'getBrandKit'>;
   subjectService: Pick<SubjectService, 'getSubject'>;
   webBaseUrl?: string;
+  contactLinkSecret?: string;
   fetchImpl?: typeof fetch;
 }): SeoService {
   return new SeoService({
@@ -104,6 +116,7 @@ export function createSeoService(options: {
     brandKitService: options.brandKitService,
     subjectService: options.subjectService,
     webBaseUrl: options.webBaseUrl,
+    contactLinkSecret: options.contactLinkSecret,
     fetchImpl: options.fetchImpl,
   });
 }

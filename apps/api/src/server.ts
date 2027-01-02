@@ -168,6 +168,7 @@ export async function startApiServer(
         rawEnv,
         integrationsService,
         conversionsService,
+        contactLinkSecret: env.JWT_SECRET,
       }),
       seoService: createSeoService({
         integrationsService,
@@ -175,6 +176,7 @@ export async function startApiServer(
         brandKitService,
         subjectService,
         webBaseUrl: env.WEB_BASE_URL,
+        contactLinkSecret: env.JWT_SECRET,
       }),
       legacyService: new LegacyService({
         jwtSecret: env.JWT_SECRET,

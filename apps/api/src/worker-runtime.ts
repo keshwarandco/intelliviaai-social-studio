@@ -112,6 +112,7 @@ export interface MongoWorkerRuntimeDeps {
   messagingPreflight: (job: WorkerDirectMessageJob) => Promise<ComplianceDecision>;
   creditLedger: CreditLedgerService;
   saveDeliveryReceipt: (receipt: WorkerDeliveryReceiptRecord) => Promise<void>;
+  updateWebPushStatus: (update: { workspaceId: string; endpoint: string; status: 'ACTIVE' | 'EXPIRED'; lastPushedAt?: Date; lastError?: string | null }) => Promise<void>;
   disconnect: () => Promise<void>;
 }
 
@@ -353,7 +354,7 @@ export async function createMongoWorkerRuntimeDeps(
   };
 
   const { adsRepo, conversionsRepo } = createAdsWorkerRuntimeDeps({ integrationsService, rawEnv });
-  const { journeysRepo } = createPhase3WorkerRuntimeDeps({ integrationsService, messagingStore, creditLedger, fetchImpl: options.fetchImpl });
+  const { journeysRepo, updateWebPushStatus } = createPhase3WorkerRuntimeDeps({ integrationsService, messagingStore, creditLedger, fetchImpl: options.fetchImpl });
 
   return {
     outboxStore: createMongoOutboxStore(),
@@ -365,6 +366,7 @@ export async function createMongoWorkerRuntimeDeps(
     messagingPreflight,
     creditLedger,
     saveDeliveryReceipt,
+    updateWebPushStatus,
     disconnect: () => mongoose.disconnect().then(() => undefined),
   };
 }

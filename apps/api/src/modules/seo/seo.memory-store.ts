@@ -1,6 +1,9 @@
 import mongoose from 'mongoose';
 import type { GbpReviewStatus } from '../../models/gbp-review.model.js';
-import type { SeoArticleStatus } from '../../models/seo-article.model.js';
+import type {
+  SeoArticleStatus,
+  SeoTargetPublishResultDoc,
+} from '../../models/seo-article.model.js';
 import {
   SeoError,
   type CreateSeoArticleStoreInput,
@@ -104,6 +107,35 @@ export class InMemorySeoStore implements SeoStore {
     };
     this.articles.push(record);
     return { ...record };
+  }
+
+  async existsArticleBySlug(workspaceId: string, slug: string): Promise<boolean> {
+    const norm = slug.trim().toLowerCase();
+    return this.articles.some((a) => a.workspaceId === workspaceId && a.slug === norm);
+  }
+
+  async updateArticlePublishResults(
+    workspaceId: string,
+    articleId: string,
+    update: {
+      targetResults: SeoTargetPublishResultDoc[];
+      status?: SeoArticleStatus;
+      publishedAt?: Date;
+    }
+  ): Promise<StoredSeoArticle | null> {
+    const idx = this.articles.findIndex(
+      (a) => a.workspaceId === workspaceId && a.id === articleId
+    );
+    if (idx < 0) return null;
+    const next: StoredSeoArticle = {
+      ...this.articles[idx]!,
+      targetResults: [...update.targetResults],
+      ...(update.status !== undefined ? { status: update.status } : {}),
+      ...(update.publishedAt !== undefined ? { publishedAt: update.publishedAt } : {}),
+      updatedAt: new Date(),
+    };
+    this.articles[idx] = next;
+    return { ...next };
   }
 
   async listArticles(

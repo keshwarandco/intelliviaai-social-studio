@@ -168,8 +168,10 @@ export function registerSeoRoutes(app: FastifyInstance, options: SeoRoutesOption
   app.post('/api/v1/public/web-push/subscribe', async (request, reply) => {
     try {
       const ua = request.headers['user-agent'];
+      const tokenHeader = request.headers['x-contact-link-token'];
       const subscription = await options.seoService.subscribePublicWebPush({
         rawInput: request.body,
+        headerContactToken: typeof tokenHeader === 'string' ? tokenHeader : undefined,
         ipAddress: request.ip,
         userAgent: typeof ua === 'string' ? ua : undefined,
       });

@@ -82,6 +82,14 @@ export interface CreditLedgerLike {
   settleReservation?(idempotencyKey: string, organizationId?: string): Promise<void>;
 }
 
+export interface WebPushStatusUpdate {
+  workspaceId: string;
+  endpoint: string;
+  status: 'ACTIVE' | 'EXPIRED';
+  lastPushedAt?: Date;
+  lastError?: string | null;
+}
+
 export interface DirectMessageDepsObject {
   preflight: PreflightFn;
   send: DirectMessageSenderFn;
@@ -92,6 +100,7 @@ export interface DirectMessageDepsObject {
   ) => Promise<void>;
   settleCredit?: (reservationKey: string, organizationId?: string) => Promise<void>;
   saveReceipt?: (receipt: DeliveryReceiptRecord) => Promise<void>;
+  updateWebPushStatus?: (update: WebPushStatusUpdate) => Promise<void>;
 }
 
 function defaultProviderForChannel(channel: DirectChannel): string {
@@ -115,6 +124,7 @@ interface NormalizedDeps {
   refundCredit?: (reservationKey: string, reason: string, organizationId?: string) => Promise<void>;
   settleCredit?: (reservationKey: string, organizationId?: string) => Promise<void>;
   saveReceipt?: (receipt: DeliveryReceiptRecord) => Promise<void>;
+  updateWebPushStatus?: (update: WebPushStatusUpdate) => Promise<void>;
 }
 
 function normalizeDirectMessageArgs(
@@ -215,14 +225,35 @@ export async function executeDirectMessageJob(
   }
 
   let sendResult: DirectMessageSendResult;
+  const webPushEndpoint =
+    jobData.channel === 'web_push'
+      ? (jobData.webPushSubscription?.endpoint ?? jobData.to)?.trim() || ''
+      : '';
   try {
     sendResult = await deps.send(jobData);
   } catch (err) {
     const errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 1900);
-    const errorCode =
-      err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
+    const statusCode =
+      err && typeof err === 'object' && 'statusCode' in err && typeof err.statusCode === 'number'
+        ? err.statusCode
+        : undefined;
+    const isExpiredWebPush =
+      jobData.channel === 'web_push' && (statusCode === 410 || statusCode === 404);
+    const errorCode = isExpiredWebPush
+      ? 'SUBSCRIPTION_EXPIRED'
+      : err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
         ? err.code
         : 'PROVIDER_SEND_FAILED';
+    if (isExpiredWebPush && webPushEndpoint && deps.updateWebPushStatus) {
+      await deps
+        .updateWebPushStatus({
+          workspaceId: jobData.workspaceId,
+          endpoint: webPushEndpoint,
+          status: 'EXPIRED',
+          lastError: errorMessage.slice(0, 1000),
+        })
+        .catch(() => undefined);
+    }
     await refundOnce(errorMessage);
 
     const failedReceipt: DeliveryReceiptRecord = {
@@ -292,6 +323,28 @@ export async function executeDirectMessageJob(
           organizationId: jobData.organizationId,
           receiptId: jobData.receiptId,
           externalMessageId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }
+
+  if (jobData.channel === 'web_push' && webPushEndpoint && deps.updateWebPushStatus) {
+    try {
+      await deps.updateWebPushStatus({
+        workspaceId: jobData.workspaceId,
+        endpoint: webPushEndpoint,
+        status: 'ACTIVE',
+        lastPushedAt: sentReceipt.sentAt,
+        lastError: null,
+      });
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'omnichannel_dispatch.post_send_update_webpush_failed',
+          workspaceId: jobData.workspaceId,
+          endpoint: webPushEndpoint,
           error: err instanceof Error ? err.message : String(err),
         })
       );

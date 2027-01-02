@@ -122,195 +122,204 @@ async function resolveCredsOrFail(
   return creds.secrets;
 }
 
+async function publishSingleTarget(
+  target: SeoPublishTarget,
+  input: PublishTargetsInput,
+  baseUrl: string,
+  now: Date
+): Promise<SeoTargetPublishResultDoc> {
+  if (target === 'intellivia_blog') {
+    return {
+      target,
+      status: 'PUBLISHED',
+      externalId: input.slug,
+      externalUrl: `${baseUrl}/blog/${encodeURIComponent(input.workspaceSlug)}/${encodeURIComponent(input.slug)}`,
+      publishedAt: now,
+    };
+  }
+
+  if (target === 'webhook') {
+    if (!input.webhookUrl) {
+      throw new SeoPublisherError(400, 'webhookUrl is required when publishTargets includes webhook', 'MISSING_WEBHOOK_URL');
+    }
+    const parsed = await assertSafeExternalUrl(input.webhookUrl, input.dnsLookup);
+    const data = await fetchBoundedJson<{ id?: string | number }>({
+      provider: 'seo_webhook',
+      url: parsed.toString(),
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: {
+        title: input.title,
+        slug: input.slug,
+        targetKeyword: input.targetKeyword,
+        secondaryKeywords: input.secondaryKeywords,
+        metaDescription: input.metaDescription,
+        contentMarkdown: input.contentMarkdown,
+        jsonLd: input.jsonLd,
+      },
+      fetchImpl: input.fetchImpl,
+    });
+    return {
+      target,
+      status: 'PUBLISHED',
+      ...(data.id !== undefined ? { externalId: String(data.id) } : {}),
+      externalUrl: parsed.toString(),
+      publishedAt: now,
+    };
+  }
+
+  if (target === 'wordpress') {
+    const secrets = await resolveCredsOrFail(input.integrationsService, input.workspaceId, 'wordpress');
+    const siteUrl = secrets.siteUrl?.trim();
+    if (!siteUrl) {
+      throw new SeoPublisherError(503, 'wordpress siteUrl credential is missing', 'PROVIDER_UNCONFIGURED');
+    }
+    const parsedSite = await assertSafeExternalUrl(siteUrl, input.dnsLookup);
+    const authHeader = secrets.accessToken?.trim()
+      ? `Bearer ${secrets.accessToken.trim()}`
+      : secrets.username?.trim() && secrets.applicationPassword?.trim()
+        ? `Basic ${Buffer.from(`${secrets.username.trim()}:${secrets.applicationPassword.trim()}`).toString('base64')}`
+        : '';
+    if (!authHeader) {
+      throw new SeoPublisherError(503, 'wordpress authentication credentials are missing', 'PROVIDER_UNCONFIGURED');
+    }
+    const data = await fetchBoundedJson<{ id?: number | string; link?: string }>({
+      provider: 'wordpress',
+      url: `${parsedSite.origin}/wp-json/wp/v2/posts`,
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: authHeader },
+      body: {
+        title: input.title,
+        slug: input.slug,
+        content: input.contentMarkdown,
+        excerpt: input.metaDescription ?? '',
+        status: 'publish',
+      },
+      fetchImpl: input.fetchImpl,
+    });
+    return {
+      target,
+      status: 'PUBLISHED',
+      ...(data.id !== undefined ? { externalId: String(data.id) } : {}),
+      ...(data.link ? { externalUrl: data.link } : {}),
+      publishedAt: now,
+    };
+  }
+
+  if (target === 'webflow') {
+    const secrets = await resolveCredsOrFail(input.integrationsService, input.workspaceId, 'webflow');
+    const token = (secrets.accessToken ?? secrets.apiToken)?.trim();
+    const collectionId = secrets.collectionId?.trim();
+    if (!token || !collectionId) {
+      throw new SeoPublisherError(503, 'webflow accessToken and collectionId are required', 'PROVIDER_UNCONFIGURED');
+    }
+    const base = secrets.baseUrl?.trim()
+      ? (await assertSafeExternalUrl(secrets.baseUrl.trim(), input.dnsLookup)).origin
+      : 'https://api.webflow.com';
+    const data = await fetchBoundedJson<{ id?: string }>({
+      provider: 'webflow',
+      url: `${base}/v2/collections/${encodeURIComponent(collectionId)}/items`,
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: {
+        isArchived: false,
+        isDraft: false,
+        fieldData: {
+          name: input.title,
+          slug: input.slug,
+          'post-body': input.contentMarkdown,
+          ...(input.metaDescription ? { 'meta-description': input.metaDescription } : {}),
+        },
+      },
+      fetchImpl: input.fetchImpl,
+    });
+    return {
+      target,
+      status: 'PUBLISHED',
+      ...(data.id ? { externalId: data.id } : {}),
+      publishedAt: now,
+    };
+  }
+
+  const secrets = await resolveCredsOrFail(input.integrationsService, input.workspaceId, 'shopify');
+  const token = secrets.accessToken?.trim();
+  const blogId = secrets.blogId?.trim();
+  const rawShop =
+    secrets.storeUrl?.trim() ||
+    (secrets.shopDomain?.trim() ? `https://${secrets.shopDomain.trim()}` : '');
+  if (!token || !blogId || !rawShop) {
+    throw new SeoPublisherError(503, 'shopify shopDomain, accessToken, and blogId are required', 'PROVIDER_UNCONFIGURED');
+  }
+  const parsedShop = await assertSafeExternalUrl(rawShop, input.dnsLookup);
+  const data = await fetchBoundedJson<{ article?: { id?: number | string } }>({
+    provider: 'shopify_blog',
+    url: `${parsedShop.origin}/admin/api/2024-10/blogs/${encodeURIComponent(blogId)}/articles.json`,
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-shopify-access-token': token },
+    body: {
+      article: {
+        title: input.title,
+        handle: input.slug,
+        body_html: input.contentMarkdown,
+        ...(input.metaDescription ? { summary_html: input.metaDescription } : {}),
+        published: true,
+        tags: [input.targetKeyword, ...input.secondaryKeywords].join(', '),
+      },
+    },
+    fetchImpl: input.fetchImpl,
+  });
+  return {
+    target,
+    status: 'PUBLISHED',
+    ...(data.article?.id !== undefined ? { externalId: String(data.article.id) } : {}),
+    publishedAt: now,
+  };
+}
+
 /**
- * Publishes an SEO article to configured targets (`intellivia_blog`, `wordpress`,
- * `webflow`, `shopify_blog`, `webhook`) with SSRF validation and bounded 15s timeouts.
+ * Publishes an SEO article across all targets, returning partial per-target results
+ * and the first failure error so callers can persist external IDs before failing.
  */
-export async function publishArticleToTargets(
+export async function publishArticleToTargetsWithPartialResults(
   input: PublishTargetsInput
-): Promise<SeoTargetPublishResultDoc[]> {
+): Promise<{ results: SeoTargetPublishResultDoc[]; error?: SeoPublisherError }> {
   const now = input.now ?? new Date();
   const baseUrl = (input.baseUrl ?? 'https://app.intelliviaai.com').replace(/\/+$/, '');
-  const results: SeoTargetPublishResultDoc[] = [];
 
   if (input.webhookUrl) {
     await assertSafeExternalUrl(input.webhookUrl, input.dnsLookup);
   }
-
   if (input.status !== 'PUBLISHED') {
-    return input.publishTargets.map((target) => ({ target, status: 'SKIPPED' }));
+    return { results: input.publishTargets.map((target) => ({ target, status: 'SKIPPED' })) };
   }
+
+  const results: SeoTargetPublishResultDoc[] = [];
+  let firstError: SeoPublisherError | undefined;
 
   for (const target of input.publishTargets) {
-    if (target === 'intellivia_blog') {
-      results.push({
-        target,
-        status: 'PUBLISHED',
-        externalId: input.slug,
-        externalUrl: `${baseUrl}/blog/${encodeURIComponent(input.workspaceSlug)}/${encodeURIComponent(input.slug)}`,
-        publishedAt: now,
-      });
-      continue;
-    }
-
-    if (target === 'webhook') {
-      if (!input.webhookUrl) {
-        throw new SeoPublisherError(
-          400,
-          'webhookUrl is required when publishTargets includes webhook',
-          'MISSING_WEBHOOK_URL'
-        );
-      }
-      const parsed = await assertSafeExternalUrl(input.webhookUrl, input.dnsLookup);
-      const data = await fetchBoundedJson<{ id?: string | number }>({
-        provider: 'seo_webhook',
-        url: parsed.toString(),
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: {
-          title: input.title,
-          slug: input.slug,
-          targetKeyword: input.targetKeyword,
-          secondaryKeywords: input.secondaryKeywords,
-          metaDescription: input.metaDescription,
-          contentMarkdown: input.contentMarkdown,
-          jsonLd: input.jsonLd,
-        },
-        fetchImpl: input.fetchImpl,
-      });
-      results.push({
-        target,
-        status: 'PUBLISHED',
-        ...(data.id !== undefined ? { externalId: String(data.id) } : {}),
-        externalUrl: parsed.toString(),
-        publishedAt: now,
-      });
-      continue;
-    }
-
-    if (target === 'wordpress') {
-      const secrets = await resolveCredsOrFail(
-        input.integrationsService,
-        input.workspaceId,
-        'wordpress'
-      );
-      const siteUrl = secrets.siteUrl?.trim();
-      if (!siteUrl) {
-        throw new SeoPublisherError(503, 'wordpress siteUrl credential is missing', 'PROVIDER_UNCONFIGURED');
-      }
-      const parsedSite = await assertSafeExternalUrl(siteUrl, input.dnsLookup);
-      const authHeader = secrets.accessToken?.trim()
-        ? `Bearer ${secrets.accessToken.trim()}`
-        : secrets.username?.trim() && secrets.applicationPassword?.trim()
-          ? `Basic ${Buffer.from(`${secrets.username.trim()}:${secrets.applicationPassword.trim()}`).toString('base64')}`
-          : '';
-      if (!authHeader) {
-        throw new SeoPublisherError(503, 'wordpress authentication credentials are missing', 'PROVIDER_UNCONFIGURED');
-      }
-      const data = await fetchBoundedJson<{ id?: number | string; link?: string }>({
-        provider: 'wordpress',
-        url: `${parsedSite.origin}/wp-json/wp/v2/posts`,
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: authHeader },
-        body: {
-          title: input.title,
-          slug: input.slug,
-          content: input.contentMarkdown,
-          excerpt: input.metaDescription ?? '',
-          status: 'publish',
-        },
-        fetchImpl: input.fetchImpl,
-      });
-      results.push({
-        target,
-        status: 'PUBLISHED',
-        ...(data.id !== undefined ? { externalId: String(data.id) } : {}),
-        ...(data.link ? { externalUrl: data.link } : {}),
-        publishedAt: now,
-      });
-      continue;
-    }
-
-    if (target === 'webflow') {
-      const secrets = await resolveCredsOrFail(
-        input.integrationsService,
-        input.workspaceId,
-        'webflow'
-      );
-      const token = (secrets.accessToken ?? secrets.apiToken)?.trim();
-      const collectionId = secrets.collectionId?.trim();
-      if (!token || !collectionId) {
-        throw new SeoPublisherError(503, 'webflow accessToken and collectionId are required', 'PROVIDER_UNCONFIGURED');
-      }
-      const base = secrets.baseUrl?.trim()
-        ? (await assertSafeExternalUrl(secrets.baseUrl.trim(), input.dnsLookup)).origin
-        : 'https://api.webflow.com';
-      const data = await fetchBoundedJson<{ id?: string }>({
-        provider: 'webflow',
-        url: `${base}/v2/collections/${encodeURIComponent(collectionId)}/items`,
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-        body: {
-          isArchived: false,
-          isDraft: false,
-          fieldData: {
-            name: input.title,
-            slug: input.slug,
-            'post-body': input.contentMarkdown,
-            ...(input.metaDescription ? { 'meta-description': input.metaDescription } : {}),
-          },
-        },
-        fetchImpl: input.fetchImpl,
-      });
-      results.push({
-        target,
-        status: 'PUBLISHED',
-        ...(data.id ? { externalId: data.id } : {}),
-        publishedAt: now,
-      });
-      continue;
-    }
-
-    if (target === 'shopify_blog') {
-      const secrets = await resolveCredsOrFail(
-        input.integrationsService,
-        input.workspaceId,
-        'shopify'
-      );
-      const token = secrets.accessToken?.trim();
-      const blogId = secrets.blogId?.trim();
-      const rawShop =
-        secrets.storeUrl?.trim() ||
-        (secrets.shopDomain?.trim() ? `https://${secrets.shopDomain.trim()}` : '');
-      if (!token || !blogId || !rawShop) {
-        throw new SeoPublisherError(503, 'shopify shopDomain, accessToken, and blogId are required', 'PROVIDER_UNCONFIGURED');
-      }
-      const parsedShop = await assertSafeExternalUrl(rawShop, input.dnsLookup);
-      const data = await fetchBoundedJson<{ article?: { id?: number | string } }>({
-        provider: 'shopify_blog',
-        url: `${parsedShop.origin}/admin/api/2024-10/blogs/${encodeURIComponent(blogId)}/articles.json`,
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-shopify-access-token': token },
-        body: {
-          article: {
-            title: input.title,
-            handle: input.slug,
-            body_html: input.contentMarkdown,
-            ...(input.metaDescription ? { summary_html: input.metaDescription } : {}),
-            published: true,
-            tags: [input.targetKeyword, ...input.secondaryKeywords].join(', '),
-          },
-        },
-        fetchImpl: input.fetchImpl,
-      });
-      results.push({
-        target,
-        status: 'PUBLISHED',
-        ...(data.article?.id !== undefined ? { externalId: String(data.article.id) } : {}),
-        publishedAt: now,
-      });
+    try {
+      results.push(await publishSingleTarget(target, input, baseUrl, now));
+    } catch (err) {
+      const pubErr =
+        err instanceof SeoPublisherError
+          ? err
+          : new SeoPublisherError(
+              502,
+              err instanceof Error ? err.message : String(err),
+              'UPSTREAM_PUBLISH_FAILED'
+            );
+      firstError ??= pubErr;
+      results.push({ target, status: 'FAILED', error: pubErr.message.slice(0, 1000) });
     }
   }
 
-  return results;
+  return { results, error: firstError };
+}
+
+export async function publishArticleToTargets(
+  input: PublishTargetsInput
+): Promise<SeoTargetPublishResultDoc[]> {
+  const outcome = await publishArticleToTargetsWithPartialResults(input);
+  if (outcome.error) throw outcome.error;
+  return outcome.results;
 }

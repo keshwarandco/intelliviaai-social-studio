@@ -60,6 +60,7 @@ export interface FunnelsServiceOptions {
   recordConversionEvent?: (
     input: FunnelConversionEventInput
   ) => Promise<{ conversionId: string } | void>;
+  signContactLinkToken?: (input: { workspaceId: string; contactId: string }) => string;
   now?: () => Date;
 }
 
@@ -90,6 +91,7 @@ export class FunnelsService {
       fetchImpl: options.fetchImpl,
       recordAttributionTouchpoint: this.recordAttributionTouchpoint,
       recordConversionEvent: this.recordConversionEvent,
+      signContactLinkToken: options.signContactLinkToken,
       now: this.now,
     };
   }

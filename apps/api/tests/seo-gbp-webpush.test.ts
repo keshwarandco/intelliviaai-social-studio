@@ -16,7 +16,7 @@ import { InMemoryMessagingStore } from '../src/modules/messaging/messaging.store
 import { MessagingService } from '../src/modules/messaging/messaging.service.js';
 import { InMemorySeoStore } from '../src/modules/seo/seo.memory-store.js';
 import { buildSeoJsonLd } from '../src/modules/seo/seo.publishers.js';
-import { SeoService } from '../src/modules/seo/seo.service.js';
+import { SeoService, createContactLinkToken } from '../src/modules/seo/seo.service.js';
 import { signAccessToken, type WorkspaceMembershipRecord } from '../src/plugins/auth-guard.js';
 import { MissingTenantScopeError } from '../src/plugins/tenant-plugin.js';
 import {
@@ -257,6 +257,7 @@ async function buildSeoTestHarness(options: {
     fetchImpl: options.fetchImpl,
     dnsLookup: options.dnsLookup ?? (async () => [{ address: '93.184.216.34', family: 4 }]),
     webBaseUrl: 'https://app.intelliviaai.com',
+    contactLinkSecret: TEST_JWT_SECRET,
   });
 
   const app = await buildApiApp({
@@ -623,6 +624,68 @@ describe('Task 5: AI SEO Blog CMS, GBP Review Desk & Public Web Push', () => {
     expect(res.statusCode).toBe(201);
     expect(res.json().article.targetResults).toHaveLength(3);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Duplicate slug fails 409 BEFORE calling external CMS fetchImpl
+    const callsBeforeDup = fetchMock.mock.calls.length;
+    const dupRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/seo/articles',
+      headers: { authorization: `Bearer ${token}`, 'x-workspace-id': workspaceId },
+      payload: {
+        title: 'Multi Target SEO Duplicate',
+        slug: 'multi-target-seo',
+        targetKeyword: 'multi target',
+        contentMarkdown: '# Dup',
+        publishTargets: ['wordpress', 'webflow'],
+        status: 'PUBLISHED',
+      },
+    });
+    expect(dupRes.statusCode).toBe(409);
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeDup);
+
+    // Partial multi-target failure: Target 1 (wordpress) succeeds, Target 2 (webflow) fails 500 -> returns 502 AND persists both targetResults
+    const partialFetch = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      const s = String(url);
+      if (s === 'https://wp.glow.example/wp-json/wp/v2/posts') {
+        return new Response(JSON.stringify({ id: 707, link: 'https://wp.glow.example/partial' }), {
+          status: 201,
+        });
+      }
+      return new Response('Webflow down', { status: 500 });
+    });
+    const partialSeoService = new SeoService({
+      store: seoStore,
+      integrationsService,
+      unifiedAIService: { generatePostVariations: vi.fn() } as never,
+      brandKitService: deps.brandKitService,
+      subjectService: deps.subjectService,
+      fetchImpl: partialFetch,
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      contactLinkSecret: TEST_JWT_SECRET,
+    });
+    const partialApp = await buildApiApp({ ...deps, integrationsService, seoService: partialSeoService });
+    appsToClose.push(partialApp);
+
+    const partialRes = await partialApp.inject({
+      method: 'POST',
+      url: '/api/v1/seo/articles',
+      headers: { authorization: `Bearer ${token}`, 'x-workspace-id': workspaceId },
+      payload: {
+        title: 'Partial Publish SEO',
+        slug: 'partial-publish-seo',
+        targetKeyword: 'partial seo',
+        contentMarkdown: '# Partial',
+        publishTargets: ['wordpress', 'webflow'],
+        status: 'PUBLISHED',
+      },
+    });
+    expect(partialRes.statusCode).toBe(502);
+    const persistedPartial = seoStore.articles.find((a) => a.slug === 'partial-publish-seo');
+    expect(persistedPartial).toBeDefined();
+    expect(persistedPartial?.targetResults).toEqual([
+      expect.objectContaining({ target: 'wordpress', status: 'PUBLISHED', externalId: '707' }),
+      expect.objectContaining({ target: 'webflow', status: 'FAILED' }),
+    ]);
   });
 
   it('enforces human-in-the-loop GBP review sync, ai-draft, and fail-closed approve-reply', async () => {
@@ -890,6 +953,7 @@ describe('Task 5: AI SEO Blog CMS, GBP Review Desk & Public Web Push', () => {
       brandKitService: deps.brandKitService,
       subjectService: deps.subjectService,
       dnsLookup: async () => [{ address: '142.250.180.4', family: 4 }],
+      contactLinkSecret: TEST_JWT_SECRET,
       onWebPushSubscribed: async (sub) => {
         if (sub.contactId) {
           messagingStore.seedWebPushSubscription?.(sub.workspaceId, sub.contactId, {
@@ -961,13 +1025,71 @@ describe('Task 5: AI SEO Blog CMS, GBP Review Desk & Public Web Push', () => {
     expect(noSubSend.statusCode).toBe(400);
     expect(noSubSend.json().code).toBe('MISSING_WEB_PUSH_SUBSCRIPTION');
 
-    // Public subscribe resolved strictly via workspaceSlug
+    // Rejects contactId without valid signed contactToken (403 INVALID_CONTACT_LINK_TOKEN)
+    const unsignedContactSub = await app.inject({
+      method: 'POST',
+      url: '/api/v1/public/web-push/subscribe',
+      payload: {
+        workspaceSlug: 'glow-clinic-uk',
+        contactId,
+        endpoint: 'https://fcm.googleapis.com/fcm/send/token-unsigned',
+        keys: {
+          p256dh: 'BOr9sW0examplePublicKeyValueForWebPush123456',
+          auth: 'authSecret1234',
+        },
+        consentGranted: true,
+      },
+    });
+    expect(unsignedContactSub.statusCode).toBe(403);
+    expect(unsignedContactSub.json().code).toBe('INVALID_CONTACT_LINK_TOKEN');
+
+    const badTokenSub = await app.inject({
+      method: 'POST',
+      url: '/api/v1/public/web-push/subscribe',
+      payload: {
+        workspaceSlug: 'glow-clinic-uk',
+        contactId,
+        contactToken: 'tampered.token',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/token-tampered',
+        keys: {
+          p256dh: 'BOr9sW0examplePublicKeyValueForWebPush123456',
+          auth: 'authSecret1234',
+        },
+        consentGranted: true,
+      },
+    });
+    expect(badTokenSub.statusCode).toBe(403);
+
+    // Anonymous subscription (no contactId) succeeds without contactToken
+    const anonSub = await app.inject({
+      method: 'POST',
+      url: '/api/v1/public/web-push/subscribe',
+      payload: {
+        workspaceSlug: 'glow-clinic-uk',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/token-anon-1',
+        keys: {
+          p256dh: 'BOr9sW0examplePublicKeyValueForWebPush123456',
+          auth: 'authSecret1234',
+        },
+        consentGranted: true,
+      },
+    });
+    expect(anonSub.statusCode).toBe(201);
+    expect(anonSub.json().subscription.contactId).toBeUndefined();
+
+    // Public subscribe with contactId + valid HMAC contactToken resolved strictly via workspaceSlug
+    const contactToken = createContactLinkToken({
+      workspaceId,
+      contactId,
+      secret: TEST_JWT_SECRET,
+    });
     const subOk = await app.inject({
       method: 'POST',
       url: '/api/v1/public/web-push/subscribe',
       payload: {
         workspaceSlug: 'glow-clinic-uk',
         contactId,
+        contactToken,
         endpoint: 'https://fcm.googleapis.com/fcm/send/token-real-1',
         keys: {
           p256dh: 'BOr9sW0examplePublicKeyValueForWebPush123456',

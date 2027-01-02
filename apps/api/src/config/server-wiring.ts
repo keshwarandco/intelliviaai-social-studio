@@ -72,39 +72,20 @@ export function createEnvPlatformCredentials(
       case 'anthropic': return compactSecrets({ apiKey: rawEnv.ANTHROPIC_API_KEY });
       case 'runway': return compactSecrets({ apiKey: rawEnv.RUNWAY_API_KEY });
       case 'web_push':
-        return compactSecrets({
-          publicKey: rawEnv.VAPID_PUBLIC_KEY,
-          privateKey: rawEnv.VAPID_PRIVATE_KEY,
-          subject: rawEnv.VAPID_SUBJECT,
-        });
+        return compactSecrets({ publicKey: rawEnv.VAPID_PUBLIC_KEY, privateKey: rawEnv.VAPID_PRIVATE_KEY, subject: rawEnv.VAPID_SUBJECT });
       case 'tiktok':
-        return compactSecrets({
-          clientKey: rawEnv.TIKTOK_CLIENT_KEY,
-          clientSecret: rawEnv.TIKTOK_CLIENT_SECRET,
-        });
+        return compactSecrets({ clientKey: rawEnv.TIKTOK_CLIENT_KEY, clientSecret: rawEnv.TIKTOK_CLIENT_SECRET });
       case 'pinterest':
-        return compactSecrets({
-          appId: rawEnv.PINTEREST_APP_ID,
-          appSecret: rawEnv.PINTEREST_APP_SECRET,
-        });
+        return compactSecrets({ appId: rawEnv.PINTEREST_APP_ID, appSecret: rawEnv.PINTEREST_APP_SECRET });
       case 'meta':
         return compactSecrets({ appId: rawEnv.META_APP_ID, appSecret: rawEnv.META_APP_SECRET });
       case 'linkedin':
-        return compactSecrets({
-          clientId: rawEnv.LINKEDIN_CLIENT_ID,
-          clientSecret: rawEnv.LINKEDIN_CLIENT_SECRET,
-        });
+        return compactSecrets({ clientId: rawEnv.LINKEDIN_CLIENT_ID, clientSecret: rawEnv.LINKEDIN_CLIENT_SECRET });
       case 'google_business':
       case 'youtube':
-        return compactSecrets({
-          clientId: rawEnv.GOOGLE_CLIENT_ID,
-          clientSecret: rawEnv.GOOGLE_CLIENT_SECRET,
-        });
+        return compactSecrets({ clientId: rawEnv.GOOGLE_CLIENT_ID, clientSecret: rawEnv.GOOGLE_CLIENT_SECRET });
       case 'x_twitter':
-        return compactSecrets({
-          clientId: rawEnv.X_CLIENT_ID,
-          clientSecret: rawEnv.X_CLIENT_SECRET,
-        });
+        return compactSecrets({ clientId: rawEnv.X_CLIENT_ID, clientSecret: rawEnv.X_CLIENT_SECRET });
       case 'meta_whatsapp_cloud':
         return compactSecrets({
           phoneNumberId: rawEnv.WHATSAPP_PHONE_NUMBER_ID ?? rawEnv.META_WHATSAPP_PHONE_NUMBER_ID,
@@ -130,10 +111,7 @@ export function createEnvPlatformCredentials(
           dltEntityId: rawEnv.DLT_ENTITY_ID,
         });
       case 'resend_email':
-        return compactSecrets({
-          apiKey: rawEnv.RESEND_API_KEY,
-          fromEmail: rawEnv.RESEND_FROM_EMAIL ?? rawEnv.DEFAULT_FROM_EMAIL,
-        });
+        return compactSecrets({ apiKey: rawEnv.RESEND_API_KEY, fromEmail: rawEnv.RESEND_FROM_EMAIL ?? rawEnv.DEFAULT_FROM_EMAIL });
       default:
         return null;
     }

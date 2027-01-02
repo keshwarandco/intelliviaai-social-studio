@@ -36,6 +36,7 @@ export interface PublicFunnelDeps {
   recordConversionEvent: (
     input: FunnelConversionEventInput
   ) => Promise<{ conversionId: string } | void>;
+  signContactLinkToken?: (input: { workspaceId: string; contactId: string }) => string;
   now: () => Date;
 }
 
@@ -181,6 +182,14 @@ export async function handlePublicFunnelSubmit(
     funnelId: funnel.id,
     contactId,
     ...(conversionEventId ? { conversionEventId } : {}),
+    ...(deps.signContactLinkToken
+      ? {
+          webPushContactToken: deps.signContactLinkToken({
+            workspaceId: funnel.workspaceId,
+            contactId,
+          }),
+        }
+      : {}),
   };
 }
 

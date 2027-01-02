@@ -5,6 +5,7 @@ import type {
   CreditLedgerLike,
   DeliveryReceiptRecord,
   PreflightFn,
+  WebPushStatusUpdate,
 } from '../queues/omnichannel-dispatch.worker.js';
 import type { FetchLike } from './http-client.js';
 import { WhatsAppCloudAdapter } from './whatsapp-cloud.adapter.js';
@@ -32,6 +33,7 @@ export interface DefaultWorkerDepsOptions extends DefaultAdaptersOptions {
   messagingPreflight?: PreflightFn;
   creditLedger?: CreditLedgerLike;
   saveDeliveryReceipt?: (receipt: DeliveryReceiptRecord) => Promise<void>;
+  updateWebPushStatus?: (update: WebPushStatusUpdate) => Promise<void>;
 }
 
 /**
@@ -149,6 +151,7 @@ export function createDefaultWorkerDeps(
       ? (key, orgId) => options.creditLedger!.settleReservation!(key, orgId)
       : undefined,
     saveReceipt: options.saveDeliveryReceipt,
+    updateWebPushStatus: options.updateWebPushStatus,
     send: async (job: DirectMessageJobData): Promise<DirectMessageSendResult> => {
       const provider =
         job.provider?.trim() ||

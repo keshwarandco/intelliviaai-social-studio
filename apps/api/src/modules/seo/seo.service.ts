@@ -1,9 +1,5 @@
 import { z } from 'zod';
-import {
-  SeoArticleCreateSchema,
-  WebPushSubscribeSchema,
-  httpsPublicUrlSchema,
-} from '@intellivia/shared';
+import { SeoArticleCreateSchema, httpsPublicUrlSchema } from '@intellivia/shared';
 import { GBP_REVIEW_STATUSES } from '../../models/gbp-review.model.js';
 import { SEO_ARTICLE_STATUSES } from '../../models/seo-article.model.js';
 import { isValidObjectIdValue } from '../../plugins/tenant-plugin.js';
@@ -22,7 +18,7 @@ import {
   SeoPublisherError,
   assertSafeExternalUrl,
   buildSeoJsonLd,
-  publishArticleToTargets,
+  publishArticleToTargetsWithPartialResults,
 } from './seo.publishers.js';
 import { MongoSeoStore } from './seo.store.js';
 import {
@@ -32,10 +28,20 @@ import {
   type StoredSeoArticle,
   type StoredWebPushSubscription,
 } from './seo.types.js';
+import {
+  createContactLinkToken,
+  subscribeWorkspaceWebPush,
+  verifyContactLinkToken,
+} from './seo.webpush.js';
 
 export { InMemorySeoStore } from './seo.memory-store.js';
 export { MongoSeoStore } from './seo.store.js';
-export { SeoError, SeoPublisherError };
+export {
+  SeoError,
+  SeoPublisherError,
+  createContactLinkToken,
+  verifyContactLinkToken,
+};
 
 const CreateArticleRequestSchema = SeoArticleCreateSchema.extend({
   webhookUrl: httpsPublicUrlSchema.optional(),
@@ -53,11 +59,6 @@ const ListGbpReviewsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(100),
 });
 
-const PublicWebPushContextSchema = z.object({
-  workspaceSlug: z.string().trim().toLowerCase().min(1).max(100).optional(),
-  funnelSlug: z.string().trim().toLowerCase().min(1).max(120).optional(),
-});
-
 export interface SeoServiceOptions {
   store?: SeoStore;
   integrationsService: Pick<IntegrationsService, 'resolveProviderCredentials'>;
@@ -67,6 +68,7 @@ export interface SeoServiceOptions {
   fetchImpl?: typeof fetch;
   dnsLookup?: DnsLookupFn;
   webBaseUrl?: string;
+  contactLinkSecret?: string;
   onWebPushSubscribed?: (sub: StoredWebPushSubscription) => Promise<void> | void;
   now?: () => Date;
 }
@@ -80,6 +82,7 @@ export class SeoService {
   private readonly fetchImpl?: typeof fetch;
   private readonly dnsLookup?: DnsLookupFn;
   private readonly webBaseUrl: string;
+  private readonly contactLinkSecret?: string;
   private readonly onWebPushSubscribed?: (sub: StoredWebPushSubscription) => Promise<void> | void;
   private readonly now: () => Date;
 
@@ -92,6 +95,7 @@ export class SeoService {
     this.fetchImpl = options.fetchImpl;
     this.dnsLookup = options.dnsLookup;
     this.webBaseUrl = options.webBaseUrl ?? 'https://app.intelliviaai.com';
+    this.contactLinkSecret = options.contactLinkSecret;
     this.onWebPushSubscribed = options.onWebPushSubscribed;
     this.now = options.now ?? (() => new Date());
   }
@@ -122,6 +126,18 @@ export class SeoService {
     const ws = await this.store.findActiveWorkspaceById(params.workspaceId);
     if (!ws) {
       throw new SeoError(404, 'Active workspace not found', 'WORKSPACE_NOT_FOUND');
+    }
+
+    if (await this.store.existsArticleBySlug(params.workspaceId, parsed.slug)) {
+      throw new SeoError(
+        409,
+        `Article slug "${parsed.slug}" already exists`,
+        'ARTICLE_SLUG_CONFLICT'
+      );
+    }
+
+    if (parsed.webhookUrl) {
+      await assertSafeExternalUrl(parsed.webhookUrl, this.dnsLookup);
     }
 
     let aiBrief: Record<string, unknown> | undefined;
@@ -175,7 +191,35 @@ export class SeoService {
       updatedAt: now,
     });
 
-    const targetResults = await publishArticleToTargets({
+    const created = await this.store.createArticle({
+      workspaceId: params.workspaceId,
+      organizationId: params.organizationId,
+      title: parsed.title,
+      slug: parsed.slug,
+      targetKeyword: parsed.targetKeyword,
+      secondaryKeywords: parsed.secondaryKeywords,
+      metaDescription: parsed.metaDescription,
+      contentMarkdown: parsed.contentMarkdown,
+      subjectId: parsed.subjectId,
+      publishTargets: parsed.publishTargets,
+      schemaType: parsed.schemaType,
+      jsonLd,
+      aiBrief,
+      isAiGenerated,
+      status: parsed.status,
+      publishedAt,
+      targetResults:
+        parsed.status === 'PUBLISHED'
+          ? []
+          : parsed.publishTargets.map((target) => ({ target, status: 'SKIPPED' })),
+      createdByUserId: params.userId,
+    });
+
+    if (parsed.status !== 'PUBLISHED') {
+      return created;
+    }
+
+    const { results, error } = await publishArticleToTargetsWithPartialResults({
       workspaceId: params.workspaceId,
       workspaceSlug: ws.slug,
       title: parsed.title,
@@ -195,26 +239,22 @@ export class SeoService {
       now,
     });
 
-    return this.store.createArticle({
-      workspaceId: params.workspaceId,
-      organizationId: params.organizationId,
-      title: parsed.title,
-      slug: parsed.slug,
-      targetKeyword: parsed.targetKeyword,
-      secondaryKeywords: parsed.secondaryKeywords,
-      metaDescription: parsed.metaDescription,
-      contentMarkdown: parsed.contentMarkdown,
-      subjectId: parsed.subjectId,
-      publishTargets: parsed.publishTargets,
-      schemaType: parsed.schemaType,
-      jsonLd,
-      aiBrief,
-      isAiGenerated,
-      status: parsed.status,
-      publishedAt,
-      targetResults,
-      createdByUserId: params.userId,
-    });
+    const anyPublished = results.some((r) => r.status === 'PUBLISHED');
+    const finalStatus = error && !anyPublished ? 'FAILED' : 'PUBLISHED';
+    const updated = await this.store.updateArticlePublishResults(
+      params.workspaceId,
+      created.id,
+      {
+        targetResults: results,
+        status: finalStatus,
+        ...(finalStatus === 'PUBLISHED' ? { publishedAt: now } : {}),
+      }
+    );
+
+    if (error) {
+      throw error;
+    }
+    return updated ?? { ...created, targetResults: results };
   }
 
   async listArticles(workspaceId: string, rawQuery?: unknown): Promise<StoredSeoArticle[]> {
@@ -276,97 +316,21 @@ export class SeoService {
     return approveWorkspaceGbpReviewReply(this.gbpDeps(), params);
   }
 
-  async subscribePublicWebPush(params: {
+  subscribePublicWebPush(params: {
     rawInput: unknown;
+    headerContactToken?: string;
     ipAddress?: string;
     userAgent?: string;
   }): Promise<StoredWebPushSubscription> {
-    if (
-      params.rawInput &&
-      typeof params.rawInput === 'object' &&
-      !Array.isArray(params.rawInput) &&
-      Object.prototype.hasOwnProperty.call(params.rawInput, 'workspaceId')
-    ) {
-      throw new SeoError(
-        400,
-        'Unauthenticated workspaceId is not accepted; provide workspaceSlug or funnelSlug',
-        'UNTRUSTED_WORKSPACE_ID'
-      );
-    }
-
-    const subInput = WebPushSubscribeSchema.parse(params.rawInput);
-    const ctxInput = PublicWebPushContextSchema.parse(params.rawInput);
-    await assertSafeExternalUrl(subInput.endpoint, this.dnsLookup);
-
-    let workspaceId: string | undefined;
-    let organizationId: string | undefined;
-    let funnelId = subInput.funnelId;
-
-    if (ctxInput.funnelSlug) {
-      const funnel = await this.store.findPublishedFunnelTargetPublic({
-        funnelSlug: ctxInput.funnelSlug,
-      });
-      if (!funnel) {
-        throw new SeoError(404, 'Published funnel not found', 'FUNNEL_NOT_FOUND');
-      }
-      workspaceId = funnel.workspaceId;
-      organizationId = funnel.organizationId;
-      funnelId = funnel.funnelId;
-    } else if (ctxInput.workspaceSlug) {
-      const ws = await this.store.findActiveWorkspaceBySlugPublic(ctxInput.workspaceSlug);
-      if (!ws) {
-        throw new SeoError(404, 'Active workspace not found', 'WORKSPACE_NOT_FOUND');
-      }
-      workspaceId = ws.id;
-      organizationId = ws.organizationId;
-      if (funnelId) {
-        const ok = await this.store.verifyFunnelInWorkspace(workspaceId, funnelId);
-        if (!ok) {
-          throw new SeoError(404, 'Published funnel not found in workspace', 'FUNNEL_NOT_FOUND');
-        }
-      }
-    } else if (funnelId) {
-      const funnel = await this.store.findPublishedFunnelTargetPublic({ funnelId });
-      if (!funnel) {
-        throw new SeoError(404, 'Published funnel not found', 'FUNNEL_NOT_FOUND');
-      }
-      workspaceId = funnel.workspaceId;
-      organizationId = funnel.organizationId;
-    } else {
-      throw new SeoError(
-        400,
-        'Public web-push subscription requires workspaceSlug, funnelSlug, or published funnelId',
-        'WORKSPACE_RESOLUTION_REQUIRED'
-      );
-    }
-
-    if (subInput.contactId) {
-      const linked = await this.store.verifyAndOptInWebPushContact({
-        workspaceId,
-        contactId: subInput.contactId,
-        purpose: 'Customer web push notifications',
-        source: ctxInput.funnelSlug
-          ? `funnel:${ctxInput.funnelSlug}`
-          : `workspace:${ctxInput.workspaceSlug ?? workspaceId}`,
-        ipAddress: params.ipAddress,
-        userAgent: params.userAgent,
-      });
-      if (!linked) {
-        throw new SeoError(404, 'Contact not found in workspace', 'CONTACT_NOT_FOUND');
-      }
-    }
-
-    const sub = await this.store.upsertWebPushSubscription({
-      workspaceId,
-      organizationId,
-      endpoint: subInput.endpoint,
-      keys: subInput.keys,
-      expirationTime: subInput.expirationTime ?? null,
-      funnelId,
-      contactId: subInput.contactId,
-      userAgent: params.userAgent,
-    });
-    await this.onWebPushSubscribed?.(sub);
-    return sub;
+    return subscribeWorkspaceWebPush(
+      {
+        store: this.store,
+        dnsLookup: this.dnsLookup,
+        contactLinkSecret: this.contactLinkSecret,
+        onWebPushSubscribed: this.onWebPushSubscribed,
+        now: this.now,
+      },
+      params
+    );
   }
 }

@@ -257,6 +257,7 @@ describe('Task 5: WebPushAdapter (RFC 8291/8292 VAPID) & Worker Dispatch', () =>
     const settleReservation = vi.fn().mockResolvedValue(undefined);
     const refundReservation = vi.fn().mockResolvedValue(undefined);
     const saveReceipt = vi.fn().mockResolvedValue(undefined);
+    const updateWebPushStatus = vi.fn().mockResolvedValue(undefined);
 
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(null, {
@@ -274,6 +275,7 @@ describe('Task 5: WebPushAdapter (RFC 8291/8292 VAPID) & Worker Dispatch', () =>
           : null,
       creditLedger: { settleReservation, refundReservation },
       saveDeliveryReceipt: saveReceipt,
+      updateWebPushStatus,
     });
 
     const sent = await executeDirectMessageJob(
@@ -301,6 +303,98 @@ describe('Task 5: WebPushAdapter (RFC 8291/8292 VAPID) & Worker Dispatch', () =>
     expect(sent.externalMessageId).toBe('https://fcm.googleapis.com/fcm/send/receipt-99');
     expect(settleReservation).toHaveBeenCalledWith('res-wp-1', 'org-1');
     expect(refundReservation).not.toHaveBeenCalled();
+    expect(updateWebPushStatus).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspaceId: 'ws-1',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/sub-1',
+        status: 'ACTIVE',
+        lastPushedAt: expect.any(Date),
+      })
+    );
+
+    // 410 Gone marks subscription EXPIRED and refunds reserved credit
+    const goneDeps = createDefaultWorkerDeps({
+      fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(new Response('Gone', { status: 410 })),
+      dnsLookup: publicDns,
+      resolveMessagingCredentials: async () => ({
+        publicKey: vapid.publicKey,
+        privateKey: vapid.privateKey,
+      }),
+      creditLedger: { settleReservation, refundReservation },
+      saveDeliveryReceipt: saveReceipt,
+      updateWebPushStatus,
+    });
+    const expired410 = await executeDirectMessageJob(
+      {
+        receiptId: 'rec-wp-410',
+        workspaceId: 'ws-1',
+        organizationId: 'org-1',
+        channel: 'web_push',
+        provider: 'web_push',
+        contactId: 'c-1',
+        to: 'https://fcm.googleapis.com/fcm/send/sub-gone',
+        subject: 'Reminder',
+        body: 'Gone test',
+        webPushSubscription: {
+          endpoint: 'https://fcm.googleapis.com/fcm/send/sub-gone',
+          keys: { p256dh: subscriber.p256dh, auth: subscriber.auth },
+        },
+        creditReservationKey: 'res-wp-410',
+      },
+      goneDeps
+    );
+    expect(expired410.status).toBe('FAILED');
+    expect(expired410.errorCode).toBe('SUBSCRIPTION_EXPIRED');
+    expect(updateWebPushStatus).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspaceId: 'ws-1',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/sub-gone',
+        status: 'EXPIRED',
+        lastError: expect.stringMatching(/410/),
+      })
+    );
+
+    // 404 Not Found also marks subscription EXPIRED
+    const notFoundDeps = createDefaultWorkerDeps({
+      fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(new Response('Not Found', { status: 404 })),
+      dnsLookup: publicDns,
+      resolveMessagingCredentials: async () => ({
+        publicKey: vapid.publicKey,
+        privateKey: vapid.privateKey,
+      }),
+      creditLedger: { settleReservation, refundReservation },
+      saveDeliveryReceipt: saveReceipt,
+      updateWebPushStatus,
+    });
+    const expired404 = await executeDirectMessageJob(
+      {
+        receiptId: 'rec-wp-404',
+        workspaceId: 'ws-1',
+        organizationId: 'org-1',
+        channel: 'web_push',
+        provider: 'web_push',
+        contactId: 'c-1',
+        to: 'https://fcm.googleapis.com/fcm/send/sub-404',
+        subject: 'Reminder',
+        body: '404 test',
+        webPushSubscription: {
+          endpoint: 'https://fcm.googleapis.com/fcm/send/sub-404',
+          keys: { p256dh: subscriber.p256dh, auth: subscriber.auth },
+        },
+        creditReservationKey: 'res-wp-404',
+      },
+      notFoundDeps
+    );
+    expect(expired404.status).toBe('FAILED');
+    expect(expired404.errorCode).toBe('SUBSCRIPTION_EXPIRED');
+    expect(updateWebPushStatus).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspaceId: 'ws-1',
+        endpoint: 'https://fcm.googleapis.com/fcm/send/sub-404',
+        status: 'EXPIRED',
+        lastError: expect.stringMatching(/404/),
+      })
+    );
 
     const blockedExpo = await executeDirectMessageJob(
       {

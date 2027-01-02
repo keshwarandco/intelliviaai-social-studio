@@ -17,6 +17,7 @@ import {
   type DeliveryReceiptRecord,
   type DirectMessageDepsObject,
   type PreflightFn,
+  type WebPushStatusUpdate,
 } from './queues/omnichannel-dispatch.worker.js';
 import {
   createRedisLeaseManager,
@@ -82,6 +83,7 @@ export interface WorkerRuntimeOptions {
   messagingPreflight?: PreflightFn;
   creditLedger?: CreditLedgerLike;
   saveDeliveryReceipt?: (receipt: DeliveryReceiptRecord) => Promise<void>;
+  updateWebPushStatus?: (update: WebPushStatusUpdate) => Promise<void>;
   adsRepo?: Omit<AdsDispatchDeps, 'meta' | 'google' | 'linkedin'> & Omit<AdsSyncDeps, 'meta' | 'google' | 'linkedin'>;
   conversionsRepo?: Omit<CapiDispatchDeps, 'metaCapi' | 'googleEnhanced'>;
   journeysRepo?: JourneyStepDeps;
@@ -194,6 +196,7 @@ export async function bootWorkerRuntime(
         messagingPreflight: options.messagingPreflight ?? mongoDeps?.messagingPreflight,
         creditLedger: options.creditLedger ?? mongoDeps?.creditLedger,
         saveDeliveryReceipt: options.saveDeliveryReceipt ?? mongoDeps?.saveDeliveryReceipt,
+        updateWebPushStatus: options.updateWebPushStatus ?? mongoDeps?.updateWebPushStatus,
       });
 
     const messagingWorker = createOmnichannelDispatchWorker({

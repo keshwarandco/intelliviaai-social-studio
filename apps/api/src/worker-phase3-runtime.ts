@@ -5,6 +5,7 @@ import { JourneyEnrollmentModel, type JourneyEnrollmentStatus } from './models/j
 import { JourneyModel } from './models/journey.model.js';
 import { LegacyNotificationModel } from './models/legacy-records.model.js';
 import { enqueueOutboxEvent } from './models/outbox-event.model.js';
+import { WebPushSubscriptionModel } from './models/web-push-subscription.model.js';
 import { CreditLedgerError, type CreditLedgerService } from './modules/billing/credit-ledger.service.js';
 import { checkRecipientCompliance, type ComplianceDecision } from './modules/compliance/preflight.service.js';
 import { IntegrationError, type IntegrationsService } from './modules/integrations/integrations.service.js';
@@ -126,6 +127,13 @@ export function createPhase3WorkerRuntimeDeps(options: {
   dnsLookup?: DnsLookupFn;
 }): {
   journeysRepo: WorkerJourneysRepo;
+  updateWebPushStatus: (update: {
+    workspaceId: string;
+    endpoint: string;
+    status: 'ACTIVE' | 'EXPIRED';
+    lastPushedAt?: Date;
+    lastError?: string | null;
+  }) => Promise<void>;
 } {
   const fetchImpl = options.fetchImpl ?? fetch;
   const messagingService = new MessagingService({
@@ -339,5 +347,24 @@ export function createPhase3WorkerRuntimeDeps(options: {
     },
   };
 
-  return { journeysRepo };
+  const updateWebPushStatus = async (input: {
+    workspaceId: string;
+    endpoint: string;
+    status: 'ACTIVE' | 'EXPIRED';
+    lastPushedAt?: Date;
+    lastError?: string | null;
+  }): Promise<void> => {
+    if (!isValidObjectIdValue(input.workspaceId) || !input.endpoint.trim()) return;
+    const set: Record<string, unknown> = { status: input.status };
+    const unset: Record<string, 1> = {};
+    if (input.lastPushedAt) set.lastPushedAt = input.lastPushedAt;
+    if (input.lastError === null) unset.lastError = 1;
+    else if (input.lastError !== undefined) set.lastError = input.lastError.slice(0, 1000);
+    await WebPushSubscriptionModel.updateOne(
+      { workspaceId: input.workspaceId, endpoint: input.endpoint.trim() },
+      { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) }
+    );
+  };
+
+  return { journeysRepo, updateWebPushStatus };
 }

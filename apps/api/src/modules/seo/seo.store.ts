@@ -8,6 +8,7 @@ import {
   SeoArticleModel,
   type SeoArticleDoc,
   type SeoArticleStatus,
+  type SeoTargetPublishResultDoc,
 } from '../../models/seo-article.model.js';
 import {
   WebPushSubscriptionModel,
@@ -175,6 +176,38 @@ export class MongoSeoStore implements SeoStore {
       }
       throw err;
     }
+  }
+
+  async existsArticleBySlug(workspaceId: string, slug: string): Promise<boolean> {
+    if (!isValidObjectIdValue(workspaceId)) return false;
+    const found = await SeoArticleModel.findOne({
+      workspaceId,
+      slug: slug.trim().toLowerCase(),
+    })
+      .select({ _id: 1 })
+      .lean();
+    return found !== null;
+  }
+
+  async updateArticlePublishResults(
+    workspaceId: string,
+    articleId: string,
+    update: {
+      targetResults: SeoTargetPublishResultDoc[];
+      status?: SeoArticleStatus;
+      publishedAt?: Date;
+    }
+  ): Promise<StoredSeoArticle | null> {
+    if (!isValidObjectIdValue(workspaceId) || !isValidObjectIdValue(articleId)) return null;
+    const set: Record<string, unknown> = { targetResults: update.targetResults };
+    if (update.status !== undefined) set.status = update.status;
+    if (update.publishedAt !== undefined) set.publishedAt = update.publishedAt;
+    const doc = await SeoArticleModel.findOneAndUpdate(
+      { _id: articleId, workspaceId },
+      { $set: set },
+      { new: true }
+    ).lean();
+    return doc ? mapSeoArticle(doc as WithObjectId<SeoArticleDoc>) : null;
   }
 
   async listArticles(
