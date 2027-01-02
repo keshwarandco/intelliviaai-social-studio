@@ -1,6 +1,15 @@
+import { z } from 'zod';
 import type { MailboxProvider } from '@intellivia/shared';
 import type { MailboxConnectionStatus } from '../../models/mailbox-connection.model.js';
 import type { EncryptedBlob } from '../integrations/vault-crypto.js';
+
+export const MailboxSendInputSchema = z.object({
+  toEmail: z.string().trim().email().max(320),
+  subject: z.string().trim().min(1).max(300),
+  bodyText: z.string().trim().min(1).max(100_000),
+  threadId: z.string().trim().min(1).max(120).optional(),
+});
+export type MailboxSendInput = z.infer<typeof MailboxSendInputSchema>;
 
 export class MailboxSyncError extends Error {
   public readonly statusCode: number;

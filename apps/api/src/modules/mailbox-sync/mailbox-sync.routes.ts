@@ -92,6 +92,25 @@ export function registerMailboxAndResidencyRoutes(
         }
       }
     );
+
+    app.post<{ Params: { id: string } }>(
+      '/api/v1/inbox/mailboxes/:id/send',
+      { preHandler: [requireWorkspaceAuth(['inbox:reply'])] },
+      async (request, reply) => {
+        try {
+          const ctx = request.workspaceContext;
+          if (!ctx) return await reply.code(403).send({ error: 'Workspace context required' });
+          const sent = await mailboxService.sendMailboxReply(
+            ctx.workspaceId,
+            request.params.id,
+            request.body
+          );
+          return await reply.code(200).send(sent);
+        } catch (err) {
+          return handleRouteError(reply, err);
+        }
+      }
+    );
   }
 
   if (options.regionRouter) {

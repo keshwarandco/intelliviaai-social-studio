@@ -11,15 +11,19 @@ import { toPublicInboxThread, type TeamInboxPushAlert } from '../inbox/inbox.hel
 import { InboxSseHub } from '../inbox/inbox.sse.js';
 import type { InboxStore } from '../inbox/inbox.store.js';
 import { InMemoryMailboxSyncStore } from './mailbox-sync.memory-store.js';
+import { ingestInboundMailboxMessage } from './mailbox-sync.ingest.js';
 import { createMailboxProviderAdapter } from './mailbox-sync.providers.js';
 import { MongoMailboxSyncStore } from './mailbox-sync.store.js';
 import {
+  MailboxSendInputSchema,
   MailboxSyncError,
   toPublicMailboxConnection,
   type MailboxConnectionStore,
   type MailboxOAuthConfig,
+  type MailboxProviderAdapter,
   type MailboxSyncSummary,
   type PublicMailboxConnection,
+  type StoredMailboxConnection,
 } from './mailbox-sync.types.js';
 
 export { InMemoryMailboxSyncStore, MailboxSyncError, MongoMailboxSyncStore };
@@ -40,12 +44,6 @@ export interface MailboxSyncServiceOptions {
   notifyTeamPush?: (alert: TeamInboxPushAlert) => Promise<void>;
   slaMinutes?: number;
   now?: () => Date;
-}
-
-function isDuplicateKeyError(err: unknown): boolean {
-  return Boolean(
-    err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 11000
-  );
 }
 
 /**
@@ -139,38 +137,58 @@ export class MailboxSyncService {
     return { queued: true, connectionId };
   }
 
-  async syncConnectionNow(
-    workspaceId: string,
-    connectionId: string,
-    options: { maxMessages?: number; fullResync?: boolean; sinceCursor?: string } = {}
-  ): Promise<MailboxSyncSummary> {
+  private async prepareActiveAdapter(workspaceId: string, connectionId: string): Promise<{
+    conn: StoredMailboxConnection;
+    adapter: MailboxProviderAdapter;
+    accessToken: string;
+  }> {
     const conn = await this.store.findById(workspaceId, connectionId);
-    if (!conn) {
-      throw new MailboxSyncError(404, 'Mailbox connection not found', 'MAILBOX_NOT_FOUND');
-    }
+    if (!conn) throw new MailboxSyncError(404, 'Mailbox connection not found', 'MAILBOX_NOT_FOUND');
     if (conn.status === 'DISCONNECTED') {
       throw new MailboxSyncError(409, 'Mailbox connection is disconnected', 'MAILBOX_DISCONNECTED');
     }
-
     const adapter = createMailboxProviderAdapter(conn.provider, this.oauthConfig, this.fetchImpl);
     const decrypted = this.store.decryptConnectionTokens(conn);
     let accessToken = decrypted.accessToken;
     let refreshToken = decrypted.refreshToken;
     const now = this.now();
 
-    try {
-      if (conn.tokenExpiresAt && conn.tokenExpiresAt.getTime() <= now.getTime() + 60_000) {
-        const refreshed = await adapter.refreshAccessToken(refreshToken);
-        accessToken = refreshed.accessToken;
-        refreshToken = refreshed.refreshToken ?? refreshToken;
-        await this.store.updateSyncState(workspaceId, connectionId, {
-          tokens: { accessToken, refreshToken },
-          tokenExpiresAt: new Date(now.getTime() + refreshed.expiresInSeconds * 1000),
-          status: 'ACTIVE',
-          lastError: null,
-        });
-      }
+    if (conn.tokenExpiresAt && conn.tokenExpiresAt.getTime() <= now.getTime() + 60_000) {
+      const refreshed = await adapter.refreshAccessToken(refreshToken);
+      accessToken = refreshed.accessToken;
+      refreshToken = refreshed.refreshToken ?? refreshToken;
+      await this.store.updateSyncState(workspaceId, connectionId, {
+        tokens: { accessToken, refreshToken },
+        tokenExpiresAt: new Date(now.getTime() + refreshed.expiresInSeconds * 1000),
+        status: 'ACTIVE',
+        lastError: null,
+      });
+    }
+    return { conn, adapter, accessToken };
+  }
 
+  private async handleSyncFailure(workspaceId: string, connectionId: string, err: unknown): Promise<never> {
+    if (err instanceof MailboxSyncError && err.code === 'OAUTH_REVOKED') {
+      await this.store.updateSyncState(workspaceId, connectionId, {
+        status: 'NEEDS_REAUTH',
+        lastError: err.message,
+      });
+    } else {
+      await this.store.updateSyncState(workspaceId, connectionId, {
+        lastError: err instanceof Error ? err.message : 'Mailbox sync error',
+      });
+    }
+    throw err;
+  }
+
+  async syncConnectionNow(
+    workspaceId: string,
+    connectionId: string,
+    options: { maxMessages?: number; fullResync?: boolean; sinceCursor?: string } = {}
+  ): Promise<MailboxSyncSummary> {
+    try {
+      const { conn, adapter, accessToken } = await this.prepareActiveAdapter(workspaceId, connectionId);
+      const now = this.now();
       const poll = await adapter.pollMessages({
         accessToken,
         sinceCursor: options.fullResync ? undefined : options.sinceCursor ?? conn.syncCursor,
@@ -180,8 +198,20 @@ export class MailboxSyncService {
 
       let ingestedCount = 0;
       let deduplicatedCount = 0;
+      const ingestDeps = {
+        inboxStore: this.inboxStore,
+        sseHub: this.sseHub,
+        notifyTeamPush: this.notifyTeamPush,
+        slaMinutes: this.slaMinutes,
+        now,
+      };
       for (const msg of poll.messages) {
-        const isDuplicate = await this.ingestInboundMessage(conn.organizationId, workspaceId, msg);
+        const isDuplicate = await ingestInboundMailboxMessage(
+          ingestDeps,
+          conn.organizationId,
+          workspaceId,
+          msg
+        );
         if (isDuplicate) deduplicatedCount += 1;
         else ingestedCount += 1;
       }
@@ -200,125 +230,67 @@ export class MailboxSyncService {
         nextCursor: poll.nextCursor ?? conn.syncCursor,
       };
     } catch (err) {
-      if (err instanceof MailboxSyncError && err.code === 'OAUTH_REVOKED') {
-        await this.store.updateSyncState(workspaceId, connectionId, {
-          status: 'NEEDS_REAUTH',
-          lastError: err.message,
-        });
-      } else {
-        await this.store.updateSyncState(workspaceId, connectionId, {
-          lastError: err instanceof Error ? err.message : 'Mailbox sync error',
-        });
-      }
-      throw err;
+      return this.handleSyncFailure(workspaceId, connectionId, err);
     }
   }
 
-  private async ingestInboundMessage(
-    organizationId: string,
+  async sendMailboxReply(
     workspaceId: string,
-    msg: {
-      externalMessageId: string;
-      externalThreadKey: string;
-      fromEmail: string;
-      fromName?: string;
-      subject?: string;
-      bodyText: string;
-      receivedAt: Date;
-    }
-  ): Promise<boolean> {
-    const now = this.now();
-    const record = {
-      id: randomUUID(),
-      direction: 'inbound' as const,
-      channel: 'email' as const,
-      body: msg.bodyText,
-      subject: msg.subject,
-      mediaUrls: [],
-      isInternal: false,
-      isAiGenerated: false,
-      mentionedUserIds: [],
-      externalMessageId: msg.externalMessageId,
-      deliveryStatus: 'RECEIVED' as const,
-      createdAt: msg.receivedAt,
-    };
-    const inboundPatch = {
-      status: 'OPEN' as const,
-      lastMessageAt: msg.receivedAt,
-      lastDirection: 'inbound' as const,
-      slaDueAt: new Date(now.getTime() + this.slaMinutes * 60_000),
-      slaBreached: false,
-      ...(msg.fromName ? { contactName: msg.fromName } : {}),
-    };
-
-    const existing = await this.inboxStore.findThreadByExternalKey(
-      workspaceId,
-      'email',
-      msg.externalThreadKey
-    );
-    let resultThread;
-    let deduplicated = false;
-
-    if (existing) {
-      const appended = await this.inboxStore.appendInboundMessage(
-        workspaceId,
-        existing.id,
-        record,
-        inboundPatch
-      );
-      if (!appended) return true;
-      resultThread = appended.thread;
-      deduplicated = appended.deduplicated;
-    } else {
-      try {
-        resultThread = await this.inboxStore.createThread({
-          workspaceId,
-          organizationId,
-          contactName: msg.fromName,
-          contactEmail: msg.fromEmail,
-          channel: 'email',
-          externalThreadKey: msg.externalThreadKey,
-          status: 'OPEN',
-          subject: msg.subject,
-          slaDueAt: inboundPatch.slaDueAt,
-          slaBreached: false,
-          lastMessageAt: msg.receivedAt,
-          lastDirection: 'inbound',
-          unreadCount: 1,
-          messages: [record],
-        });
-      } catch (err) {
-        if (!isDuplicateKeyError(err)) throw err;
-        const winner = await this.inboxStore.findThreadByExternalKey(
-          workspaceId,
-          'email',
-          msg.externalThreadKey
-        );
-        if (!winner) throw err;
-        const appended = await this.inboxStore.appendInboundMessage(
-          workspaceId,
-          winner.id,
-          record,
-          inboundPatch
-        );
-        if (!appended) return true;
-        resultThread = appended.thread;
-        deduplicated = appended.deduplicated;
+    connectionId: string,
+    rawInput: unknown
+  ): Promise<{ externalMessageId: string; provider: StoredMailboxConnection['provider'] }> {
+    const parsed = MailboxSendInputSchema.parse(rawInput);
+    try {
+      const { conn, adapter, accessToken } = await this.prepareActiveAdapter(workspaceId, connectionId);
+      if (!conn.syncOutbound) {
+        throw new MailboxSyncError(409, 'Outbound mailbox sync is disabled for this connection', 'OUTBOUND_SYNC_DISABLED');
       }
-    }
 
-    if (!deduplicated && resultThread) {
-      const publicThread = toPublicInboxThread(resultThread);
-      this.sseHub?.publish(workspaceId, 'message.received', { thread: publicThread });
-      if (this.notifyTeamPush) {
-        await this.notifyTeamPush({
-          workspaceId,
-          threadId: publicThread.id,
-          channel: 'email',
-          preview: msg.bodyText.slice(0, 140),
-        }).catch(() => undefined);
+      let existingThreadKey: string | undefined;
+      const thread = parsed.threadId
+        ? await this.inboxStore.findThreadById(workspaceId, parsed.threadId)
+        : null;
+      if (parsed.threadId && !thread) {
+        throw new MailboxSyncError(404, 'Inbox thread not found', 'THREAD_NOT_FOUND');
       }
+      if (thread) existingThreadKey = thread.externalThreadKey;
+
+      const sent = await adapter.sendMessage({
+        accessToken,
+        toEmail: parsed.toEmail,
+        subject: parsed.subject,
+        bodyText: parsed.bodyText,
+        threadKey: existingThreadKey,
+      });
+
+      const now = this.now();
+      if (thread) {
+        const updated = await this.inboxStore.appendMessageAndUpdate(
+          workspaceId,
+          thread.id,
+          {
+            id: randomUUID(),
+            direction: 'outbound',
+            channel: 'email',
+            body: parsed.bodyText,
+            subject: parsed.subject,
+            mediaUrls: [],
+            isInternal: false,
+            isAiGenerated: false,
+            mentionedUserIds: [],
+            externalMessageId: sent.externalMessageId,
+            deliveryStatus: 'SENT',
+            createdAt: now,
+          },
+          { lastMessageAt: now, lastDirection: 'outbound', slaBreached: false, unreadCount: 0 }
+        );
+        if (updated) {
+          this.sseHub?.publish(workspaceId, 'thread.updated', { thread: toPublicInboxThread(updated) });
+        }
+      }
+      return { externalMessageId: sent.externalMessageId, provider: conn.provider };
+    } catch (err) {
+      return this.handleSyncFailure(workspaceId, connectionId, err);
     }
-    return deduplicated;
   }
 }

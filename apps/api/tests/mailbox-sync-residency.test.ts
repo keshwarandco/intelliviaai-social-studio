@@ -92,6 +92,10 @@ describe('Phase 4 2-Way Gmail/M365 OAuth Mailbox Sync & Multi-Region DataRouter'
         return jsonResponse({ emailAddress: 'sales@agency-uk.co.uk', historyId: '100' });
       }
 
+      if (url === 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send') {
+        return jsonResponse({ id: 'gmail-sent-99' });
+      }
+
       if (url.startsWith('https://gmail.googleapis.com/gmail/v1/users/me/messages')) {
         gmailPollCall += 1;
         return jsonResponse({
@@ -253,6 +257,28 @@ describe('Phase 4 2-Way Gmail/M365 OAuth Mailbox Sync & Multi-Region DataRouter'
     expect(threads).toHaveLength(1);
     expect(threads[0]?.messages).toHaveLength(1);
     expect(threads[0]?.unreadCount).toBe(1);
+
+    // 2-way outbound send via connected Gmail OAuth appends outbound message and hits Gmail messages/send
+    const outboundRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/inbox/mailboxes/${conn.id}/send`,
+      headers: { authorization: `Bearer ${ownerToken}`, 'x-workspace-id': workspaceId },
+      payload: {
+        toEmail: 'buyer@client.co.uk',
+        subject: 'Re: Q2 Campaign Budget',
+        bodyText: 'Approved! Starting Monday.',
+        threadId: threads[0]!.id,
+      },
+    });
+    expect(outboundRes.statusCode).toBe(200);
+    expect(outboundRes.json()).toMatchObject({
+      externalMessageId: 'gmail-sent-99',
+      provider: 'gmail_oauth',
+    });
+    const updatedThreads = await inboxStore.listThreads(workspaceId, {});
+    expect(updatedThreads[0]?.messages).toHaveLength(2);
+    expect(updatedThreads[0]?.lastDirection).toBe('outbound');
+    expect(updatedThreads[0]?.slaBreached).toBe(false);
 
     // Simulate OAuth token revocation (`invalid_grant`) -> marks NEEDS_REAUTH honestly
     currentNow = new Date('2027-01-02T12:00:00.000Z');
