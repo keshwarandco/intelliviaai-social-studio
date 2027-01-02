@@ -50,7 +50,8 @@ export type WorkerQueueName =
   | 'omnichannel-dispatch'
   | 'ads-dispatch'
   | 'capi-dispatch'
-  | 'journey-step';
+  | 'journey-step'
+  | 'mailbox-sync';
 
 export interface OutboxPollerOptions {
   store: OutboxStore;
@@ -76,6 +77,7 @@ const EVENT_QUEUE_MAP: Record<string, WorkerQueueName> = {
   'ads.campaign.status_update': 'ads-dispatch',
   'conversion.dispatch.requested': 'capi-dispatch',
   'journey.step.due': 'journey-step',
+  'mailbox.sync.due': 'mailbox-sync',
 };
 
 /**
@@ -161,7 +163,7 @@ export class OutboxPoller {
           },
           {
             jobId: sanitizeBullJobId(event.idempotencyKey),
-            ...(queueName === 'journey-step'
+            ...(queueName === 'journey-step' || queueName === 'mailbox-sync'
               ? { attempts: 3, backoff: { type: 'exponential', delay: 5_000 } }
               : {}),
             removeOnComplete: 100,

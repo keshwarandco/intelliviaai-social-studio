@@ -1,5 +1,17 @@
 import { z } from 'zod';
 
+const optionalMongoUri = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+  z
+    .string()
+    .trim()
+    .refine(
+      (value) => /^mongodb(\+srv)?:\/\//.test(value),
+      'Regional MONGODB_URI must start with mongodb:// or mongodb+srv://'
+    )
+    .optional()
+);
+
 const apiEnvSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -13,6 +25,14 @@ const apiEnvSchema = z
         (value) => /^mongodb(\+srv)?:\/\//.test(value),
         'MONGODB_URI must start with mongodb:// or mongodb+srv://'
       ),
+    DATA_REGION_STRICT: z.preprocess(
+      (value) => (value === 'true' || value === true ? true : false),
+      z.boolean().default(false)
+    ),
+    MONGODB_URI_UK_EU: optionalMongoUri,
+    MONGODB_URI_US_CA: optionalMongoUri,
+    MONGODB_URI_AP_AU: optionalMongoUri,
+    MONGODB_URI_IN: optionalMongoUri,
     REDIS_URL: z
       .string()
       .trim()

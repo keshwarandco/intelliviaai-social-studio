@@ -87,6 +87,9 @@ describe('API Composition Root (apps/api/src/app.ts)', () => {
       { method: 'GET', url: '/api/v1/mobile/home-command' },
       { method: 'POST', url: '/api/v1/mobile/devices/register' },
       { method: 'POST', url: '/api/v1/mobile/alerts/dispatch' },
+      { method: 'GET', url: '/api/v1/inbox/mailboxes' },
+      { method: 'POST', url: '/api/v1/inbox/mailboxes/connect' },
+      { method: 'GET', url: '/api/v1/workspace/residency' },
       { method: 'POST', url: '/api/v1/compliance/dsar/export' },
       { method: 'GET', url: '/api/leads' },
     ];

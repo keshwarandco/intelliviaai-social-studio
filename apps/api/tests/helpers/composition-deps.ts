@@ -43,6 +43,11 @@ import {
   MobilePushService,
   createStoreBackedHomeCommandReader,
 } from '../../src/modules/mobile-push/mobile-push.service.js';
+import {
+  InMemoryMailboxSyncStore,
+  MailboxSyncService,
+} from '../../src/modules/mailbox-sync/mailbox-sync.service.js';
+import { RegionConnectionRouter } from '../../src/modules/residency/region-router.js';
 import { LegacyService } from '../../src/modules/legacy-bridge/legacy.service.js';
 import { createInMemoryLegacyStore } from '../../src/modules/legacy-bridge/legacy.memory-store.js';
 
@@ -267,6 +272,15 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     subjectService,
     notifyTeamPush: (alert) => mobilePushService.notifyInboxTeamAlert(alert),
   });
+  const mailboxSyncService = new MailboxSyncService({
+    store: new InMemoryMailboxSyncStore({ vaultMasterKey: TEST_VAULT_KEY }),
+    inboxStore,
+    notifyTeamPush: (alert) => mobilePushService.notifyInboxTeamAlert(alert),
+  });
+  const regionRouter = new RegionConnectionRouter({
+    defaultUri: 'mongodb://127.0.0.1:27017/intellivia_test',
+    strict: false,
+  });
   const journeysService = new JourneysService({
     store: new InMemoryJourneysStore(),
     enqueueOutbox: async () => ({}),
@@ -331,6 +345,8 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     seoService,
     attributionService,
     mobilePushService,
+    mailboxSyncService,
+    regionRouter,
     legacyService,
     ...overrides,
   };

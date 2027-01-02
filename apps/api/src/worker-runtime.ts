@@ -17,8 +17,10 @@ import {
   type WorkerConversionsRepo,
 } from './worker-ads-runtime.js';
 import { createPhase3WorkerRuntimeDeps, type WorkerJourneysRepo } from './worker-phase3-runtime.js';
+import { createPhase4WorkerRuntimeDeps, type WorkerMailboxRepo } from './worker-phase4-runtime.js';
 
 export * from './worker-phase3-runtime.js';
+export * from './worker-phase4-runtime.js';
 
 export interface WorkerOutboxRecord {
   id: string;
@@ -108,6 +110,7 @@ export interface MongoWorkerRuntimeDeps {
   adsRepo: WorkerAdsRepo;
   conversionsRepo: WorkerConversionsRepo;
   journeysRepo: WorkerJourneysRepo;
+  mailboxRepo: WorkerMailboxRepo;
   resolveMessagingCredentials: (workspaceId: string, provider: string) => Promise<Record<string, string> | null>;
   messagingPreflight: (job: WorkerDirectMessageJob) => Promise<ComplianceDecision>;
   creditLedger: CreditLedgerService;
@@ -355,6 +358,7 @@ export async function createMongoWorkerRuntimeDeps(
 
   const { adsRepo, conversionsRepo } = createAdsWorkerRuntimeDeps({ integrationsService, rawEnv });
   const { journeysRepo, updateWebPushStatus } = createPhase3WorkerRuntimeDeps({ integrationsService, messagingStore, creditLedger, fetchImpl: options.fetchImpl });
+  const { mailboxRepo } = createPhase4WorkerRuntimeDeps({ vaultMasterKey: options.vaultMasterKey, rawEnv, fetchImpl: options.fetchImpl });
 
   return {
     outboxStore: createMongoOutboxStore(),
@@ -362,6 +366,7 @@ export async function createMongoWorkerRuntimeDeps(
     adsRepo,
     conversionsRepo,
     journeysRepo,
+    mailboxRepo,
     resolveMessagingCredentials,
     messagingPreflight,
     creditLedger,

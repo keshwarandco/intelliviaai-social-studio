@@ -46,6 +46,8 @@ import {
   JOURNEY_STEP_QUEUE,
   type JourneyStepDeps,
 } from './queues/journey-step.worker.js';
+import { bootPhase4WorkerComponents } from './phase4-runtime.js';
+import { MAILBOX_SYNC_QUEUE, type MailboxSyncWorkerDeps } from './queues/mailbox-sync.worker.js';
 import type { FetchLike } from './providers/http-client.js';
 import {
   createDefaultMessagingAdapters,
@@ -87,6 +89,7 @@ export interface WorkerRuntimeOptions {
   adsRepo?: Omit<AdsDispatchDeps, 'meta' | 'google' | 'linkedin'> & Omit<AdsSyncDeps, 'meta' | 'google' | 'linkedin'>;
   conversionsRepo?: Omit<CapiDispatchDeps, 'metaCapi' | 'googleEnhanced'>;
   journeysRepo?: JourneyStepDeps;
+  mailboxRepo?: MailboxSyncWorkerDeps;
 }
 
 export interface WorkerRuntimeHandle {
@@ -97,12 +100,14 @@ export interface WorkerRuntimeHandle {
   adsSyncQueue: Queue;
   capiDispatchQueue: Queue;
   journeyStepQueue: Queue;
+  mailboxSyncQueue: Queue;
   socialWorker: Worker;
   messagingWorker: Worker;
   adsDispatchWorker: Worker;
   adsSyncWorker: Worker;
   capiDispatchWorker: Worker;
   journeyStepWorker: Worker;
+  mailboxSyncWorker: Worker;
   poller?: OutboxPoller;
   shutdown: () => Promise<void>;
 }
@@ -259,6 +264,9 @@ export async function bootWorkerRuntime(
         scheduleNextStep: failMissingRepo,
       },
     });
+    const { mailboxSyncQueue, mailboxSyncWorker } = bootPhase4WorkerComponents({
+      connection, concurrency: env.WORKER_CONCURRENCY, prefix: bullPrefix, mailboxRepo: options.mailboxRepo ?? mongoDeps?.mailboxRepo,
+    });
 
     if (adsRepo && rawEnv.ENABLE_HOURLY_ADS_SYNC !== 'false') {
       await adsSyncQueue.add(
@@ -284,6 +292,7 @@ export async function bootWorkerRuntime(
           [ADS_DISPATCH_QUEUE]: adsDispatchQueue,
           [CAPI_DISPATCH_QUEUE]: capiDispatchQueue,
           [JOURNEY_STEP_QUEUE]: journeyStepQueue,
+          [MAILBOX_SYNC_QUEUE]: mailboxSyncQueue,
         },
       });
       poller.start(env.OUTBOX_POLL_INTERVAL_MS);
@@ -292,20 +301,12 @@ export async function bootWorkerRuntime(
     const shutdown = async (): Promise<void> => {
       await poller?.stop();
       await Promise.all([
-        socialWorker.close(),
-        messagingWorker.close(),
-        adsDispatchWorker.close(),
-        adsSyncWorker.close(),
-        capiDispatchWorker.close(),
-        journeyStepWorker.close(),
+        socialWorker.close(), messagingWorker.close(), adsDispatchWorker.close(),
+        adsSyncWorker.close(), capiDispatchWorker.close(), journeyStepWorker.close(), mailboxSyncWorker.close(),
       ]);
       await Promise.all([
-        socialQueue.close(),
-        messagingQueue.close(),
-        adsDispatchQueue.close(),
-        adsSyncQueue.close(),
-        capiDispatchQueue.close(),
-        journeyStepQueue.close(),
+        socialQueue.close(), messagingQueue.close(), adsDispatchQueue.close(),
+        adsSyncQueue.close(), capiDispatchQueue.close(), journeyStepQueue.close(), mailboxSyncQueue.close(),
       ]);
       if (ownsRedis) {
         await redis.quit();
@@ -321,12 +322,14 @@ export async function bootWorkerRuntime(
       adsSyncQueue,
       capiDispatchQueue,
       journeyStepQueue,
+      mailboxSyncQueue,
       socialWorker,
       messagingWorker,
       adsDispatchWorker,
       adsSyncWorker,
       capiDispatchWorker,
       journeyStepWorker,
+      mailboxSyncWorker,
       poller,
       shutdown,
     };

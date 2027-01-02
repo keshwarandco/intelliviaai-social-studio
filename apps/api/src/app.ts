@@ -43,6 +43,9 @@ import { registerAttributionRoutes } from './modules/attribution/attribution.rou
 import type { AttributionService } from './modules/attribution/attribution.service.js';
 import { registerMobilePushRoutes } from './modules/mobile-push/mobile-push.routes.js';
 import type { MobilePushService } from './modules/mobile-push/mobile-push.service.js';
+import { registerMailboxAndResidencyRoutes } from './modules/mailbox-sync/mailbox-sync.routes.js';
+import type { MailboxSyncService } from './modules/mailbox-sync/mailbox-sync.service.js';
+import type { RegionConnectionRouter } from './modules/residency/region-router.js';
 import { registerLegacyRoutes } from './modules/legacy-bridge/legacy.routes.js';
 import type { LegacyService } from './modules/legacy-bridge/legacy.service.js';
 
@@ -83,6 +86,8 @@ export interface ApiAppDeps {
   seoService?: SeoService;
   attributionService?: AttributionService;
   mobilePushService?: MobilePushService;
+  mailboxSyncService?: MailboxSyncService;
+  regionRouter?: RegionConnectionRouter;
   legacyService: LegacyService;
 }
 
@@ -216,6 +221,13 @@ export async function buildApiApp(deps: ApiAppDeps): Promise<FastifyInstance> {
   if (deps.mobilePushService) {
     registerMobilePushRoutes(app, {
       mobilePushService: deps.mobilePushService,
+    });
+  }
+
+  if (deps.mailboxSyncService || deps.regionRouter) {
+    registerMailboxAndResidencyRoutes(app, {
+      mailboxSyncService: deps.mailboxSyncService,
+      regionRouter: deps.regionRouter,
     });
   }
 

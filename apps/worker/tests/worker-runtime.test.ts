@@ -107,8 +107,8 @@ describe('bootWorkerRuntime standalone Mongo/OutboxPoller lifecycle', () => {
     );
 
     await runtime.shutdown();
-    expect(mockState.workerClose).toHaveBeenCalledTimes(6);
-    expect(mockState.queueClose).toHaveBeenCalledTimes(6);
+    expect(mockState.workerClose).toHaveBeenCalledTimes(7);
+    expect(mockState.queueClose).toHaveBeenCalledTimes(7);
     expect(mockState.pollerDisconnect).toHaveBeenCalledTimes(1);
   });
 

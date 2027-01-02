@@ -21,7 +21,11 @@ import {
   withTimeout,
   type RedisStatsClient,
 } from './config/server-wiring.js';
-import { createMobilePushService } from './config/server-phase4-wiring.js';
+import {
+  createMailboxSyncService,
+  createMobilePushService,
+  createRegionConnectionRouter,
+} from './config/server-phase4-wiring.js';
 import { AuthService } from './modules/auth/auth.service.js';
 import { IntegrationsService } from './modules/integrations/integrations.service.js';
 import { CreditLedgerService } from './modules/billing/credit-ledger.service.js';
@@ -115,6 +119,12 @@ export async function startApiServer(
       subjectService,
       notifyTeamPush: (alert) => mobilePushService.notifyInboxTeamAlert(alert),
     });
+    const mailboxSyncService = createMailboxSyncService({
+      vaultMasterKey: env.VAULT_MASTER_KEY,
+      rawEnv,
+      notifyTeamPush: (alert) => mobilePushService.notifyInboxTeamAlert(alert),
+    });
+    const regionRouter = createRegionConnectionRouter(rawEnv, env.MONGODB_URI);
 
     const app = await buildApiApp({
       jwtSecret: env.JWT_SECRET,
@@ -189,6 +199,8 @@ export async function startApiServer(
       }),
       attributionService,
       mobilePushService,
+      mailboxSyncService,
+      regionRouter,
       legacyService: new LegacyService({
         jwtSecret: env.JWT_SECRET,
         chatResponder: createLegacyChatResponder({ rawEnv, integrationsService }),
