@@ -51,6 +51,22 @@ import {
   ATTRIBUTION_MODELS,
   AttributionQuerySchema,
   splitLinearAttributionMinor,
+  DATA_REGIONS,
+  MOBILE_ALERT_CATEGORIES,
+  MobileAlertCategorySchema,
+  ExpoPushTokenSchema,
+  MobilePushRegisterSchema,
+  MobilePushDispatchSchema,
+  MAILBOX_PROVIDERS,
+  MailboxProviderSchema,
+  MailboxConnectSchema,
+  MailboxSyncTriggerSchema,
+  REGION_RESIDENCY_PROFILES,
+  AGENCY_PAYOUT_PROVIDERS,
+  AgencyPayoutProviderSchema,
+  AgencyConnectedAccountCreateSchema,
+  AgencySplitCheckoutSchema,
+  splitAgencyFeeMinor,
 } from '../src/index.js';
 
 describe('@intellivia/shared contracts', () => {
@@ -764,5 +780,201 @@ describe('@intellivia/shared contracts', () => {
     expect(splitLinearAttributionMinor(500, 0)).toEqual([]);
     expect(() => splitLinearAttributionMinor(-1, 2)).toThrow();
     expect(() => splitLinearAttributionMinor(10.5, 2)).toThrow();
+  });
+
+  it('validates Phase 4 Expo push tokens, device registration, and dispatch contracts', () => {
+    expect(MOBILE_ALERT_CATEGORIES).toContain('inbox_sla');
+    expect(MobileAlertCategorySchema.parse('approval_pending')).toBe('approval_pending');
+
+    expect(ExpoPushTokenSchema.parse('ExponentPushToken[abc123_XYZ-]')).toBe(
+      'ExponentPushToken[abc123_XYZ-]'
+    );
+    expect(ExpoPushTokenSchema.parse('ExpoPushToken[token_1]')).toBe('ExpoPushToken[token_1]');
+
+    const badTokens = [
+      '',
+      'fcm:abc123',
+      'https://exp.host/--/api/v2/push/send',
+      'ExponentPushToken[]',
+      'ExponentPushToken[abc123]\r\n',
+      'ExponentPushToken[abc123]\n',
+      ' ExponentPushToken[abc123]',
+      'ExponentPushToken[abc 123]',
+    ];
+    for (const token of badTokens) {
+      expect(() => ExpoPushTokenSchema.parse(token)).toThrow();
+    }
+
+    const reg = MobilePushRegisterSchema.parse({
+      expoPushToken: 'ExponentPushToken[abc123_XYZ-]',
+      platform: 'ios',
+      deviceId: 'dev-1',
+      alertCategories: ['inbox_sla', 'approval_pending'],
+    });
+    expect(reg.platform).toBe('ios');
+    expect(reg.alertCategories).toEqual(['inbox_sla', 'approval_pending']);
+
+    expect(() =>
+      MobilePushRegisterSchema.parse({
+        expoPushToken: 'ExponentPushToken[abc123_XYZ-]',
+        platform: 'web',
+      })
+    ).toThrow();
+
+    expect(() =>
+      MobilePushRegisterSchema.parse({
+        expoPushToken: 'ExponentPushToken[abc123_XYZ-]',
+        platform: 'android',
+        alertCategories: ['unknown_category'],
+      })
+    ).toThrow();
+
+    const dispatch = MobilePushDispatchSchema.parse({
+      category: 'inbox_sla',
+      title: 'SLA Warning',
+      body: '2 VIP threads awaiting reply',
+      deepLinkPath: '/inbox/thread-1',
+      targetRoles: ['INBOX_AGENT', 'MARKETING_MANAGER'],
+    });
+    expect(dispatch.targetRoles).toEqual(['INBOX_AGENT', 'MARKETING_MANAGER']);
+  });
+
+  it('validates Phase 4 Mailbox OAuth contracts and enforces redirectUri allowlist', () => {
+    expect(MAILBOX_PROVIDERS).toEqual(['gmail_oauth', 'm365_oauth']);
+    expect(MailboxProviderSchema.parse('gmail_oauth')).toBe('gmail_oauth');
+
+    const gmail = MailboxConnectSchema.parse({
+      provider: 'gmail_oauth',
+      authorizationCode: '4/0AcvDMrAbCdEfGhIjKlMn',
+      redirectUri: 'https://app.intelliviaai.com/oauth/gmail/callback',
+      emailAddress: 'team@clinic.co.uk',
+    });
+    expect(gmail.syncInbound).toBe(true);
+    expect(gmail.syncOutbound).toBe(true);
+
+    const m365Mobile = MailboxConnectSchema.parse({
+      provider: 'm365_oauth',
+      authorizationCode: 'M.R3_BAY.authCodeValue_123',
+      redirectUri: 'intelliviaai://oauth/m365-callback',
+    });
+    expect(m365Mobile.redirectUri).toBe('intelliviaai://oauth/m365-callback');
+
+    const blockedRedirects = [
+      'http://app.intelliviaai.com/oauth/callback',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'https://localhost/oauth/callback',
+      'https://127.0.0.1/oauth/callback',
+      'https://169.254.169.254/latest/meta-data',
+      'https://[::1]/oauth/callback',
+      'https://mailbox.internal/callback',
+      'https://service.local/callback',
+      'https://user:pass@app.intelliviaai.com/callback',
+      'https://app.intelliviaai.com/callback\r\nX-Header: bad',
+      'intelliviaai://bad host/cb',
+      'intelliviaai://cb?next=https://evil.com',
+    ];
+    for (const redirectUri of blockedRedirects) {
+      expect(() =>
+        MailboxConnectSchema.parse({
+          provider: 'gmail_oauth',
+          authorizationCode: 'valid-auth-code',
+          redirectUri,
+        })
+      ).toThrow();
+    }
+
+    expect(MailboxSyncTriggerSchema.parse({})).toEqual({
+      maxMessages: 50,
+      fullResync: false,
+    });
+  });
+
+  it('covers all 4 DATA_REGIONS in REGION_RESIDENCY_PROFILES and validates agency split billing math', () => {
+    expect(Object.keys(REGION_RESIDENCY_PROFILES).sort()).toEqual([...DATA_REGIONS].sort());
+    for (const region of DATA_REGIONS) {
+      const profile = REGION_RESIDENCY_PROFILES[region];
+      expect(profile.cloudRegion.length).toBeGreaterThan(0);
+      expect(profile.residencyNote.length).toBeGreaterThan(0);
+      expect(profile.timezoneDefault.length).toBeGreaterThan(0);
+    }
+
+    expect(AGENCY_PAYOUT_PROVIDERS).toEqual(['stripe_connect', 'razorpay_route']);
+    expect(AgencyPayoutProviderSchema.parse('stripe_connect')).toBe('stripe_connect');
+
+    const stripeAcc = AgencyConnectedAccountCreateSchema.parse({
+      provider: 'stripe_connect',
+      displayName: 'Apex Digital UK',
+      contactEmail: 'finance@apexdigital.co.uk',
+      currency: 'GBP',
+      externalAccountId: 'acct_123456',
+    });
+    expect(stripeAcc.defaultPlatformFeeBps).toBe(1000);
+
+    const rzpAcc = AgencyConnectedAccountCreateSchema.parse({
+      provider: 'razorpay_route',
+      displayName: 'Mumbai Growth Co',
+      contactEmail: 'billing@mumbaigrowth.in',
+      currency: 'INR',
+      gstin: '27abcde1234f1z5',
+    });
+    expect(rzpAcc.gstin).toBe('27ABCDE1234F1Z5');
+
+    expect(() =>
+      AgencyConnectedAccountCreateSchema.parse({
+        provider: 'razorpay_route',
+        displayName: 'Wrong Currency',
+        contactEmail: 'a@b.com',
+        currency: 'USD',
+      })
+    ).toThrow();
+
+    expect(() =>
+      AgencyConnectedAccountCreateSchema.parse({
+        provider: 'stripe_connect',
+        displayName: 'Wrong India Gateway',
+        contactEmail: 'a@b.com',
+        currency: 'INR',
+      })
+    ).toThrow();
+
+    const checkout = AgencySplitCheckoutSchema.parse({
+      connectedAccountId: 'conn_1',
+      currency: 'GBP',
+      totalAmountMinor: 999,
+      platformFeeBps: 333,
+      description: 'Monthly retainer split',
+    });
+    expect(checkout.platformFeeBps).toBe(333);
+
+    expect(() =>
+      AgencySplitCheckoutSchema.parse({
+        connectedAccountId: 'conn_1',
+        currency: 'GBP',
+        totalAmountMinor: 999,
+        platformFeeBps: 5001,
+        description: 'Excessive fee',
+      })
+    ).toThrow();
+
+    const oddSplit = splitAgencyFeeMinor(999, 333);
+    expect(oddSplit).toEqual({ platformFeeMinor: 33, merchantNetMinor: 966 });
+    expect(oddSplit.platformFeeMinor + oddSplit.merchantNetMinor).toBe(999);
+
+    const singleUnit = splitAgencyFeeMinor(1, 500);
+    expect(singleUnit).toEqual({ platformFeeMinor: 0, merchantNetMinor: 1 });
+    expect(singleUnit.platformFeeMinor + singleUnit.merchantNetMinor).toBe(1);
+
+    const halfSingleUnit = splitAgencyFeeMinor(1, 5000);
+    expect(halfSingleUnit).toEqual({ platformFeeMinor: 1, merchantNetMinor: 0 });
+    expect(halfSingleUnit.platformFeeMinor + halfSingleUnit.merchantNetMinor).toBe(1);
+
+    expect(splitAgencyFeeMinor(0, 1000)).toEqual({ platformFeeMinor: 0, merchantNetMinor: 0 });
+
+    expect(() => splitAgencyFeeMinor(-1, 500)).toThrow();
+    expect(() => splitAgencyFeeMinor(100.5, 500)).toThrow();
+    expect(() => splitAgencyFeeMinor(1000, -1)).toThrow();
+    expect(() => splitAgencyFeeMinor(1000, 5001)).toThrow();
+    expect(() => splitAgencyFeeMinor(1000, 250.5)).toThrow();
   });
 });
