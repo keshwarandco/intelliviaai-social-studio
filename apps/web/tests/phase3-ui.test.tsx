@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 import '@testing-library/jest-dom/vitest';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
@@ -498,8 +500,9 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
     expect(screen.getByText(/push notifications are unavailable/i)).toBeInTheDocument();
     expect(pushSpy).not.toHaveBeenCalled();
 
-    // Now test with real browser PushManager + ServiceWorker + VAPID key
+    // Now test first-time visitor with real browser PushManager + ServiceWorker (/sw.js registration) + VAPID key
     cleanup();
+    expect(existsSync(path.resolve(process.cwd(), 'public/sw.js'))).toBe(true);
     const realSubscribe = vi.fn().mockResolvedValue({
       toJSON: () => ({
         endpoint: 'https://fcm.googleapis.com/fcm/send/real-sub-id',
@@ -509,15 +512,16 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
         },
       }),
     });
+    const registerSpy = vi.fn().mockResolvedValue({
+      pushManager: { subscribe: realSubscribe },
+    });
     vi.stubGlobal('Notification', { requestPermission: vi.fn().mockResolvedValue('granted') });
     vi.stubGlobal('PushManager', function PushManagerMock() {});
     Object.defineProperty(navigator, 'serviceWorker', {
       configurable: true,
       value: {
-        getRegistration: vi.fn().mockResolvedValue({
-          pushManager: { subscribe: realSubscribe },
-        }),
-        register: vi.fn(),
+        getRegistration: vi.fn().mockResolvedValue(undefined),
+        register: registerSpy,
       },
     });
 
@@ -540,7 +544,11 @@ describe('Phase 3 Web UI — Inbox, Journeys, Funnels/CNAMEs, Public go/[slug], 
     );
     fireEvent.click(screen.getByRole('button', { name: /Enable Browser Push Alerts/i }));
 
+    await waitFor(() => expect(registerSpy).toHaveBeenCalledWith('/sw.js'));
     await waitFor(() => expect(realSubscribe).toHaveBeenCalled());
+    expect(registerSpy.mock.invocationCallOrder[0]).toBeLessThan(
+      realSubscribe.mock.invocationCallOrder[0]!
+    );
     await waitFor(() =>
       expect(pushSpy).toHaveBeenCalledWith(
         expect.objectContaining({
