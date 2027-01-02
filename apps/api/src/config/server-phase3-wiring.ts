@@ -1,4 +1,5 @@
 import type { UnifiedAIService } from '../modules/ai-studio/unified-ai.service.js';
+import { AttributionService } from '../modules/attribution/attribution.service.js';
 import type { BrandKitService } from '../modules/catalog/brand-kit.service.js';
 import type { SubjectService } from '../modules/catalog/subject.service.js';
 import type { ConversionsService } from '../modules/conversions/conversions.service.js';
@@ -13,6 +14,14 @@ import {
 import type { IntegrationsService } from '../modules/integrations/integrations.service.js';
 import { JourneysService } from '../modules/journeys/journeys.service.js';
 import { SeoService, createContactLinkToken } from '../modules/seo/seo.service.js';
+
+/**
+ * Instantiates AttributionService backed by MongoAttributionStore for
+ * First-Touch / Last-Touch / Linear multi-touch attribution BI reporting.
+ */
+export function createAttributionService(): AttributionService {
+  return new AttributionService();
+}
 
 /**
  * Instantiates JourneysService backed by MongoJourneysStore and durable transactional outbox.
@@ -88,7 +97,8 @@ export function createFunnelsService(options: {
                 fbc: input.fbc,
                 gclid: input.gclid,
                 eventSourceUrl: input.eventSourceUrl,
-              }
+              },
+              { skipAttributionTouchpoint: true }
             );
             return { conversionId: res.conversion.id };
           },

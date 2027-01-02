@@ -33,6 +33,10 @@ import { InMemoryInboxStore, InboxService } from '../../src/modules/inbox/inbox.
 import { InMemoryJourneysStore, JourneysService } from '../../src/modules/journeys/journeys.service.js';
 import { FunnelsService, InMemoryFunnelsStore } from '../../src/modules/funnels/funnels.service.js';
 import { InMemorySeoStore, SeoService } from '../../src/modules/seo/seo.service.js';
+import {
+  AttributionService,
+  InMemoryAttributionStore,
+} from '../../src/modules/attribution/attribution.service.js';
 import { LegacyService } from '../../src/modules/legacy-bridge/legacy.service.js';
 import { createInMemoryLegacyStore } from '../../src/modules/legacy-bridge/legacy.memory-store.js';
 
@@ -218,11 +222,19 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     integrationsService,
     enqueueOutbox: async () => ({}),
   });
+  const conversionStore = new InMemoryConversionEventStore();
+  const attributionService = new AttributionService({
+    store: new InMemoryAttributionStore({
+      workspaceCurrencies: { [workspaceId]: uk.currency },
+      conversionStore,
+    }),
+  });
   const conversionsService = new ConversionsService({
-    store: new InMemoryConversionEventStore(),
+    store: conversionStore,
     integrationsService,
     getWorkspaceCurrency: async () => uk.currency,
     enqueueOutbox: async () => ({}),
+    recordAttributionTouchpoint: (tp) => attributionService.recordTouchpoint(tp),
   });
   const messagingService = new MessagingService({
     store: new InMemoryMessagingStore(),
@@ -243,6 +255,15 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
   });
   const funnelsService = new FunnelsService({
     store: new InMemoryFunnelsStore({ defaultWorkspaceCountry: 'GB' }),
+    recordAttributionTouchpoint: (tp) => attributionService.recordTouchpoint(tp),
+    recordConversionEvent: async (input) => {
+      const res = await conversionsService.recordAndQueueConversion(
+        { workspaceId: input.workspaceId, organizationId: input.organizationId },
+        input,
+        { skipAttributionTouchpoint: true }
+      );
+      return { conversionId: res.conversion.id };
+    },
   });
   const seoService = new SeoService({
     store: new InMemorySeoStore(),
@@ -290,6 +311,7 @@ export function createCompositionTestDeps(overrides: Partial<ApiAppDeps> = {}) {
     journeysService,
     funnelsService,
     seoService,
+    attributionService,
     legacyService,
     ...overrides,
   };

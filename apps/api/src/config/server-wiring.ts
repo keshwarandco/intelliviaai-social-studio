@@ -4,7 +4,10 @@ import { MongoAiMediaJobStore } from '../modules/ai-studio/ai-media-job.store.js
 import { VideoStudioService } from '../modules/ai-studio/video-studio.service.js';
 import { AdsService } from '../modules/ads/ads.service.js';
 import { MongoAdsStore } from '../modules/ads/ads.store.js';
-import { ConversionsService } from '../modules/conversions/conversions.service.js';
+import {
+  ConversionsService,
+  type ConversionAttributionTouchpointInput,
+} from '../modules/conversions/conversions.service.js';
 import { MongoConversionEventStore } from '../modules/conversions/conversions.store.js';
 import { MongoSocialPostStore } from '../modules/social/social-post.store.js';
 import { InboxError, InboxService, MongoInboxStore } from '../modules/inbox/inbox.service.js';
@@ -21,6 +24,7 @@ import { LegacyBridgeError, type LegacyChatResponder } from '../modules/legacy-b
 
 export { createLiveIntegrationProbe };
 export {
+  createAttributionService,
   createFunnelsService,
   createJourneysService,
   createSeoService,
@@ -276,10 +280,12 @@ export function createConversionsService(options: {
     IntegrationsService,
     'resolveProviderCredentials' | 'resolveCredentialsByIntegrationId' | 'listIntegrations'
   >;
+  recordAttributionTouchpoint?: (input: ConversionAttributionTouchpointInput) => Promise<unknown>;
 }): ConversionsService {
   return new ConversionsService({
     store: new MongoConversionEventStore(),
     integrationsService: options.integrationsService,
+    recordAttributionTouchpoint: options.recordAttributionTouchpoint,
   });
 }
 

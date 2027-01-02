@@ -1,6 +1,6 @@
+import { z } from 'zod';
 import {
   ConversionEventCreateSchema,
-  type ConversionEventCreateInput,
   type SupportedCurrency,
 } from '@intellivia/shared';
 import {
@@ -43,11 +43,44 @@ export interface RecordConversionResult {
   conversion: PublicConversionEvent;
 }
 
+export interface ConversionAttributionTouchpointInput {
+  workspaceId: string;
+  organizationId: string;
+  touchpointType: 'conversion';
+  channel?: string;
+  occurredAt: Date;
+  contactId?: string;
+  adCampaignId?: string;
+  shortCode?: string;
+  utmSource?: string;
+  utmMedium?: string;
+  utmCampaign?: string;
+  utmTerm?: string;
+  utmContent?: string;
+  conversionEventId: string;
+  valueMinor?: number;
+  currency?: SupportedCurrency;
+  idempotencyKey?: string;
+  createdByUserId?: string;
+}
+
+const ConversionAttributionFieldsSchema = ConversionEventCreateSchema.extend({
+  utmSource: z.string().trim().max(100).optional(),
+  utmMedium: z.string().trim().max(100).optional(),
+  utmCampaign: z.string().trim().max(120).optional(),
+  utmTerm: z.string().trim().max(120).optional(),
+  utmContent: z.string().trim().max(120).optional(),
+  shortLinkCode: z.string().trim().max(64).optional(),
+  shortCode: z.string().trim().max(64).optional(),
+  skipAttributionTouchpoint: z.boolean().optional(),
+});
+
 export interface ConversionsServiceOptions {
   store?: ConversionEventStore;
   integrationsService: ConversionsIntegrationsPort;
   getWorkspaceCurrency?: (workspaceId: string) => Promise<SupportedCurrency | undefined>;
   enqueueOutbox?: (input: EnqueueOutboxEventInput) => Promise<unknown>;
+  recordAttributionTouchpoint?: (input: ConversionAttributionTouchpointInput) => Promise<unknown>;
   now?: () => Date;
 }
 
@@ -71,6 +104,9 @@ export class ConversionsService {
     workspaceId: string
   ) => Promise<SupportedCurrency | undefined>;
   private readonly enqueueOutbox: (input: EnqueueOutboxEventInput) => Promise<unknown>;
+  private readonly recordAttributionTouchpoint?: (
+    input: ConversionAttributionTouchpointInput
+  ) => Promise<unknown>;
   private readonly now: () => Date;
 
   constructor(options: ConversionsServiceOptions) {
@@ -78,6 +114,7 @@ export class ConversionsService {
     this.integrationsService = options.integrationsService;
     this.getWorkspaceCurrency = options.getWorkspaceCurrency ?? defaultGetWorkspaceCurrency;
     this.enqueueOutbox = options.enqueueOutbox ?? ((input) => enqueueOutboxEvent(input));
+    this.recordAttributionTouchpoint = options.recordAttributionTouchpoint;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -88,9 +125,10 @@ export class ConversionsService {
 
   async recordAndQueueConversion(
     ctx: ConversionsActorContext,
-    rawInput: unknown
+    rawInput: unknown,
+    options?: { skipAttributionTouchpoint?: boolean }
   ): Promise<RecordConversionResult> {
-    const parsed: ConversionEventCreateInput = ConversionEventCreateSchema.parse(rawInput);
+    const parsed = ConversionAttributionFieldsSchema.parse(rawInput);
 
     if (parsed.contactId !== undefined && !isValidObjectIdValue(parsed.contactId)) {
       throw new ConversionsError(400, 'Invalid contactId', 'VALIDATION_ERROR');
@@ -197,6 +235,47 @@ export class ConversionsService {
           .catch(() => undefined);
         throw err;
       }
+    }
+
+    const shortCode = parsed.shortLinkCode?.trim() || parsed.shortCode?.trim() || undefined;
+    const hasAttributionSignals = Boolean(
+      parsed.utmSource ||
+        parsed.utmMedium ||
+        parsed.utmCampaign ||
+        parsed.utmTerm ||
+        parsed.utmContent ||
+        parsed.adCampaignId ||
+        shortCode
+    );
+    const shouldRecordTouchpoint =
+      Boolean(this.recordAttributionTouchpoint) &&
+      !options?.skipAttributionTouchpoint &&
+      !parsed.skipAttributionTouchpoint &&
+      hasAttributionSignals;
+
+    if (shouldRecordTouchpoint) {
+      await this.recordAttributionTouchpoint!({
+        workspaceId: ctx.workspaceId,
+        organizationId: ctx.organizationId,
+        touchpointType: 'conversion',
+        channel:
+          parsed.utmSource ||
+          (parsed.adCampaignId ? 'paid_ads' : shortCode ? 'short_link' : parsed.utmMedium || 'direct'),
+        occurredAt: new Date(event.eventTimeUnix * 1000),
+        ...(event.contactId ? { contactId: event.contactId } : {}),
+        ...(event.adCampaignId ? { adCampaignId: event.adCampaignId } : {}),
+        ...(shortCode ? { shortCode } : {}),
+        ...(parsed.utmSource ? { utmSource: parsed.utmSource } : {}),
+        ...(parsed.utmMedium ? { utmMedium: parsed.utmMedium } : {}),
+        ...(parsed.utmCampaign ? { utmCampaign: parsed.utmCampaign } : {}),
+        ...(parsed.utmTerm ? { utmTerm: parsed.utmTerm } : {}),
+        ...(parsed.utmContent ? { utmContent: parsed.utmContent } : {}),
+        conversionEventId: event.id,
+        ...(event.valueMinor !== undefined ? { valueMinor: event.valueMinor } : {}),
+        ...(event.currency !== undefined ? { currency: event.currency } : {}),
+        idempotencyKey: `conversion:${event.id}`,
+        ...(ctx.userId ? { createdByUserId: ctx.userId } : {}),
+      });
     }
 
     return { deduped: false, conversion: toPublicConversionEvent(event) };

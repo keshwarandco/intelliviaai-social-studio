@@ -7,6 +7,7 @@ import { parseApiEnv, type ApiEnv } from './config/env.js';
 import { assertRedisNoEviction, type RedisConfigClient } from './config/redis.js';
 import {
   createAdsService,
+  createAttributionService,
   createBullMqStatsProvider,
   createConversionsService,
   createEnvPlatformCredentials,
@@ -88,7 +89,11 @@ export async function startApiServer(
       defaultProbe: liveProbe,
     });
     const creditLedger = new CreditLedgerService();
-    const conversionsService = createConversionsService({ integrationsService });
+    const attributionService = createAttributionService();
+    const conversionsService = createConversionsService({
+      integrationsService,
+      recordAttributionTouchpoint: (input) => attributionService.recordTouchpoint(input),
+    });
     const brandKitService = new BrandKitService();
     const subjectService = new SubjectService();
     const unifiedAIService = new UnifiedAIService({
@@ -168,6 +173,7 @@ export async function startApiServer(
         rawEnv,
         integrationsService,
         conversionsService,
+        recordAttributionTouchpoint: (input) => attributionService.recordTouchpoint(input),
         contactLinkSecret: env.JWT_SECRET,
       }),
       seoService: createSeoService({
@@ -178,6 +184,7 @@ export async function startApiServer(
         webBaseUrl: env.WEB_BASE_URL,
         contactLinkSecret: env.JWT_SECRET,
       }),
+      attributionService,
       legacyService: new LegacyService({
         jwtSecret: env.JWT_SECRET,
         chatResponder: createLegacyChatResponder({ rawEnv, integrationsService }),
