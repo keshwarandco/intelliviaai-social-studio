@@ -4,9 +4,14 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
+  BarChart3,
   CalendarDays,
   CheckCircle2,
   CreditCard,
+  Filter,
+  GitBranch,
+  Globe,
+  Inbox,
   LayoutDashboard,
   Layers,
   LogIn,
@@ -30,6 +35,11 @@ const NAV_ITEMS = [
   { href: '/catalog', label: 'Catalog', icon: Layers },
   { href: '/studio', label: 'AI Studio', icon: Sparkles },
   { href: '/ads', label: 'Paid Ads', icon: Megaphone },
+  { href: '/inbox', label: 'Inbox', icon: Inbox },
+  { href: '/journeys', label: 'Journeys', icon: GitBranch },
+  { href: '/funnels', label: 'Funnels', icon: Filter },
+  { href: '/seo', label: 'SEO', icon: Globe },
+  { href: '/attribution', label: 'Attribution', icon: BarChart3 },
   { href: '/calendar', label: 'Calendar', icon: CalendarDays },
   { href: '/approvals', label: 'Approvals', icon: CheckCircle2 },
   { href: '/integrations', label: 'Integrations', icon: Plug },

@@ -218,6 +218,7 @@ export interface PresignedUploadResponse {
 }
 
 export * from './ads-types';
+export * from './phase3-types';
 
 export type {
   AspectRatio,

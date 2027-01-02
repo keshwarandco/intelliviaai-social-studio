@@ -21,6 +21,7 @@ import {
   DEFAULT_API_BASE_URL,
   resolveApiBaseUrl,
 } from './api-http';
+import { Phase3ApiClient } from './phase3-client';
 import type {
   AdCampaignRecord,
   AiCopyResponse,
@@ -292,3 +293,4 @@ export class IntelliviaApiClient extends ApiHttpTransport {
 }
 
 export const apiClient = new IntelliviaApiClient();
+export const phase3Client = new Phase3ApiClient(apiClient);
